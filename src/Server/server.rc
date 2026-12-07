@@ -1,0 +1,2 @@
+// Windows resource file for eighty-server (relay / headless server)
+IDI_ICON1 ICON "../../res/server.ico"

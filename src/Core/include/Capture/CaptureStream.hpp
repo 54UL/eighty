@@ -1,0 +1,194 @@
+#pragma once
+
+#include <Capture/IScreenCapture.hpp>
+#include <Capture/ScreenCapture.hpp>
+#include <Capture/H264Codec.hpp>
+#include <Capture/OpenH264Codec.hpp>
+#include <Audio/OpusCodec.hpp>
+#include <Net/UdpFeed.hpp>
+#include <Audio/AudioService.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <functional>
+#include <memory>
+#include <cstdint>
+#include <vector>
+
+namespace eighty
+{
+    class ThreadRegistry;
+    class WorkerThread;
+
+    struct CaptureStreamConfig
+    {
+        bool       screenEnabled = true;
+        bool       audioEnabled  = true;
+        int        targetFps     = 30;
+        int        jpegQuality   = 60;         // 1-100, JPEG only
+        float      scaleFactor   = 0.5f;
+        int        maxFrameAge   = 500;        // ms
+        int        audioChunkMs  = 100;
+        bool       regionCapture = false;
+        VideoCodec  videoCodec    = VideoCodec::H264;
+        H264Backend h264Backend  = H264Backend::MF;
+        AudioCodec  audioCodec   = AudioCodec::Opus;
+        int         h264Bitrate  = 2000000;    // 2 Mbps default
+        int         opusBitrate  = 32000;      // 32 kbps default
+    };
+
+    class CaptureStream
+    {
+    public:
+        CaptureStream();
+        ~CaptureStream();
+
+        // --- Thread registry (enables async decode + parallel downscale) ---
+        void SetThreadRegistry(ThreadRegistry* reg);
+
+        // --- Configuration ---
+        void SetConfig(const CaptureStreamConfig& cfg);
+        CaptureStreamConfig GetConfig() const;
+
+        // --- Capture backend ---
+        std::string GetBackendName() const;
+        void SetBackend(const std::string& name);
+
+        // --- Region of interest ---
+        void SetViewportRegion(const CaptureRect& region);
+
+        // --- Local capture (host side) ---
+        void StartCapture(FeedServer* server, AudioService* audio = nullptr,
+                          FeedClient* hostClient = nullptr);
+        void StopCapture();
+        bool IsCapturing() const { return capturing_.load(); }
+
+        // --- Remote receive (client side) ---
+        void BindClient(FeedClient* client);
+        void UnbindClient();
+
+        // --- Access latest frame ---
+        CompressedFrame GetLatestFrame() const;
+        std::vector<uint8_t> GetLatestRawRGB(int& w, int& h);
+        // Zero-copy access: copies into caller-provided buffer, returns data size (0 if no frame)
+        size_t GetLatestRawRGBInto(std::vector<uint8_t>& buf, int& w, int& h);
+        uint32_t GetFrameSeq() const { return frameSeq_.load(); }
+        float GetCaptureFps() const { return captureFps_.load(); }
+
+        // --- Access latest audio chunk ---
+        AudioChunk GetLatestAudioChunk() const;
+
+        // --- Stats ---
+        int GetDroppedFrames() const { return droppedFrames_.load(); }
+        int GetSentFrames() const { return sentFrames_.load(); }
+        int GetAdaptiveBitrate() const { return adaptiveBitrate_.load(); }
+
+        int GetScreenWidth() const;
+        int GetScreenHeight() const;
+
+    private:
+        void InitBackend();
+        void CaptureLoop();
+        void CaptureOnce();
+        void AudioLoop();
+        void AudioOnce();
+        void AdaptBitrate();
+        void SubmitDecode();
+
+        void SerializeFrameInto(const CompressedFrame& frame);
+        void SerializeAudioInto(
+            uint32_t seq, int64_t timestamp, uint16_t sampleRate,
+            uint8_t channels, AudioCodec codec,
+            const uint8_t* data, size_t dataLen);
+        void SendSerializedPacket();
+
+        // Async encode: encode + serialize + send on pool thread
+        void EncodeAndSend(std::vector<uint8_t> pixels, int w, int h,
+                           CaptureStreamConfig cfg, uint32_t seq, int64_t timestamp);
+
+        void HandleStreamPacket(const uint8_t* data, size_t len);
+        void HandleScreenFrame(const uint8_t* data, size_t len);
+        void HandleAudioChunk(const uint8_t* data, size_t len);
+
+        std::vector<uint8_t> Downscale(const uint8_t* rgb, int srcW, int srcH,
+                                        int dstW, int dstH);
+
+        // Thread registry (optional, enables async decode + parallel ops)
+        ThreadRegistry* threadRegistry_ = nullptr;
+
+        CaptureStreamConfig config_;
+        mutable std::mutex  configMutex_;
+
+        CaptureRect viewportRegion_;
+        mutable std::mutex regionMutex_;
+
+        FeedServer*   server_ = nullptr;
+        FeedClient*   client_ = nullptr;
+        FeedClient*   hostClient_ = nullptr;
+        AudioService* audioService_ = nullptr;
+
+        // Capture/audio threads (raw threads or WorkerThread via registry)
+        std::thread         captureThread_;
+        std::thread         audioThread_;
+        WorkerThread*       captureWorker_ = nullptr;
+        WorkerThread*       audioWorker_   = nullptr;
+        std::atomic<bool>   capturing_{false};
+
+        // Capture loop state (promoted from locals for CaptureOnce)
+        uint32_t  captureSeq_        = 0;
+        int       captureFrameCount_ = 0;
+        std::atomic<bool> h264Failed_{false};  // written from pool thread, read from capture thread
+        std::chrono::steady_clock::time_point captureLastFpsTime_;
+
+        // Reusable capture buffer (avoids ~6MB alloc per frame)
+        CapturedFrame rawFrame_;
+
+        // Async encode pipeline
+        std::atomic<bool> encodePending_{false};
+
+        mutable std::mutex  frameMutex_;
+        CompressedFrame     latestFrame_;
+        std::vector<uint8_t> latestRawRGB_;
+        int                  rawWidth_ = 0;
+        int                  rawHeight_ = 0;
+        bool                 needsDecode_ = false;
+        std::atomic<uint32_t> frameSeq_{0};
+
+        // Async decode state
+        std::mutex           decodeMutex_;
+        std::atomic<bool>    decoding_{false};
+
+        mutable std::mutex  audioMutex_;
+        AudioChunk          latestAudio_;
+        std::atomic<uint32_t> audioSeq_{0};
+
+        std::atomic<float>  captureFps_{0.f};
+        std::atomic<int>    droppedFrames_{0};
+        std::atomic<int>    sentFrames_{0};
+
+        // Capture backend
+        std::unique_ptr<IScreenCapture> capture_;
+        mutable std::mutex captureMutex_;
+
+        // Codec instances (lazy-initialized)
+        std::unique_ptr<H264Encoder>      h264Encoder_;
+        std::unique_ptr<OpenH264Encoder>  oh264Encoder_;
+        std::unique_ptr<H264Decoder>      h264Decoder_;
+        std::unique_ptr<OpusAudioEncoder> opusEncoder_;
+        std::unique_ptr<OpusAudioDecoder> opusDecoder_;
+
+        // Adaptive bitrate
+        std::atomic<int> adaptiveBitrate_{2000000};
+        std::chrono::steady_clock::time_point lastAdaptTime_;
+
+        // Reusable serialization buffer (avoids alloc per frame)
+        std::vector<uint8_t> sendBuf_;
+
+        // Reusable buffers to avoid per-frame allocations
+        std::vector<int16_t> audioSampleBuf_;   // AudioOnce reusable sample buffer
+        std::vector<uint8_t> encodeSendBuf_;    // EncodeAndSend reusable serialization buffer
+    };
+
+} // namespace eighty

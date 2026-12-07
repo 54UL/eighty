@@ -1,0 +1,40 @@
+{
+    "name": "eighty",
+    "version": "1.0.0",
+    "builtin-baseline": "587cd223b4ec2f95ac49d393843107bdbd9d8d76",
+    "dependencies": [
+      "spdlog",
+      "cereal",
+      "nlohmann-json",
+      "cpr",
+      "sqlite3",
+      "cpp-httplib",
+      "enet",
+      "ixwebsocket",
+      "openssl",
+      "opus",
+      "openh264"
+    ],
+    "default-features": ["gui"],
+    "features": {
+      "gui": {
+        "description": "Build with graphics (SDL2, OpenGL, ImGui, Charts, UI)",
+        "dependencies": [
+          {
+            "name": "sdl2",
+            "default-features": false,
+            "features": ["x11"],
+            "platform": "linux"
+          },
+          {
+            "name": "sdl2",
+            "platform": "!linux"
+          },
+          "glew",
+          "glm",
+          "stb",
+          "gtest"
+        ]
+      }
+    }
+  }

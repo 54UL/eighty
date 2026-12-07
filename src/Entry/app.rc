@@ -1,0 +1,2 @@
+// Windows resource file for Entry (Eighty UI client / monolith)
+IDI_ICON1 ICON "../../res/app.ico"

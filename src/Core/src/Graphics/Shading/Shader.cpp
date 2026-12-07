@@ -1,0 +1,41 @@
+// rendering.cpp
+#include <Graphics/Shading/Shader.hpp>
+#include <vector>
+#include <spdlog/spdlog.h>
+
+// TODO ADD TEXTURE HANDLING...
+namespace eighty {
+    Shader::Shader(const std::string &sourceCode, GLenum type) : sourceCode_(sourceCode), type_(type) {
+        Compile();
+    }
+
+    Shader::~Shader() {
+        if (shaderId_ != 0)
+            glDeleteShader(shaderId_);
+    }
+
+    GLuint Shader::GetShaderId() const {
+        return shaderId_;
+    }
+
+    void Shader::Compile() {
+        shaderId_ = glCreateShader(type_);
+        const char *source = sourceCode_.c_str();
+        glShaderSource(shaderId_, 1, &source, nullptr);
+        glCompileShader(shaderId_);
+
+        // Check compilation status
+        GLint compileStatus;
+        glGetShaderiv(shaderId_, GL_COMPILE_STATUS, &compileStatus);
+        if (compileStatus != GL_TRUE) {
+            // Handle compilation error (print log, throw exception, etc.)
+            GLint logLength;
+            glGetShaderiv(shaderId_, GL_INFO_LOG_LENGTH, &logLength);
+            std::vector<GLchar> log(logLength);
+            glGetShaderInfoLog(shaderId_, logLength, nullptr, log.data());
+            spdlog::critical("Shader compilation error: {}", log.data());
+            glDeleteShader(shaderId_);
+            shaderId_ = 0; // Mark shader as invalid
+        }
+    }
+}

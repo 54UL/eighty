@@ -1,0 +1,1074 @@
+#include <UI/UI.hpp>
+#include <Stopwatch.hpp>
+#include <Net/UdpFeed.hpp>
+#include <imgui_stdlib.h>
+#include <App/SDL2App.hpp>
+#include <Dependencies/Globals.hpp>
+#include <GlobalKeys.hpp>
+#include <Audio/SDL2AudioCapture.hpp>
+#include <Audio/WasapiCapture.hpp>
+#include <Audio/MiniAudioCapture.hpp>
+#include <Audio/PortAudioCapture.hpp>
+#include <Speech/VoskRecognizer.hpp>
+#include <Speech/WhisperRecognizer.hpp>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+#include <cstdlib>
+#include <filesystem>
+
+namespace eighty
+{
+    UI::UI(const std::shared_ptr<Engine>& engine) : engine_(engine) {}
+    UI::~UI() = default;
+
+    void UI::BuildContext()
+    {
+        ctx_.engine          = engine_.get();
+        ctx_.chat            = chat_.get();
+        ctx_.service         = activeService_;
+        ctx_.toasts          = &toasts_;
+        ctx_.telemetry       = &telemetry_;
+        ctx_.envOverrides    = &envOverrides_;
+        ctx_.systemToggles   = &systemToggles_;
+        ctx_.showDashboard   = &showDashboard_;
+        ctx_.showServerLauncher = &showServerLauncher_;
+        ctx_.processingMode  = &processingMode_;
+        ctx_.remoteService   = remoteService_.get();  // may be null initially
+
+        ctx_.connectToServer = [this](const std::string& url) {
+            if (url.empty())
+            {
+                // Switch back to local — ScreenViewerPanel handles stream unbind
+                if (remoteService_)
+                    remoteService_->GetFeedClient().SetChatRequestCallback(nullptr);
+                activeService_ = localService_.get();
+                ctx_.service = activeService_;
+                ctx_.remoteService = nullptr;
+                ctx_.PushToast("Switched to local mode", ui::kToastInfo);
+            }
+            else
+            {
+                // Switch to remote
+                if (!remoteService_)
+                    remoteService_ = std::make_unique<RemoteAppService>(*httpClient_, engine_->threadRegistry_);
+                // Identity depends on processing mode: host processes AI locally
+                bool isHost = (processingMode_ == ProcessingMode::Local);
+                remoteService_->GetFeedClient().SetIdentity(
+                    isHost ? NetClientRole::HostClient : NetClientRole::UIClient,
+                    isHost ? "Host Client" : "UI Client");
+                // If host, wire up chat request handler: process with Claude and respond
+                if (isHost && chat_)
+                {
+                    auto* ui = this;
+                    remoteService_->GetFeedClient().SetChatRequestCallback(
+                        [ui](uint32_t requestId, const std::string& message,
+                             const std::string& /*systemPrompt*/)
+                        {
+                            ui->engine_->threadRegistry_.Submit(
+                                [ui, requestId, message]()
+                                {
+                                    // Use SendMessageWithSystem to avoid Windows SendMessage macro
+                                    auto resp = ui->chat_->SendMessageWithSystem(message, "", {});
+                                    ui->remoteService_->GetFeedClient().SendChatResponse(
+                                        requestId, resp.ok ? resp.content : resp.error, resp.ok);
+
+                                    if (resp.ok)
+                                        ui->remoteService_->GetFeedClient().SendChatSync(
+                                            "assistant", resp.content, resp.timestamp);
+                                });
+                        });
+                }
+
+                remoteService_->Connect(url);
+                activeService_ = remoteService_.get();
+                ctx_.service = activeService_;
+                ctx_.remoteService = remoteService_.get();
+                // ScreenViewerPanel auto-binds stream on next CheckConnection()
+                ctx_.PushToast("Connected to " + url, ui::kToastSuccess);
+            }
+        };
+
+        ctx_.saveEnv = [this]() {
+            if (engine_->globals_)
+            {
+                std::string envPath = engine_->globals_->GetWorkingFolder() + ".env";
+                if (envOverrides_.SaveToFile(envPath))
+                    spdlog::info("[UI] Saved .env to {}", envPath);
+                else
+                    spdlog::error("[UI] Failed to save .env to {}", envPath);
+            }
+        };
+    }
+
+    void UI::SetupConfigCallbacks()
+    {
+        config_.RegisterDefaults();
+
+        auto* app = engine_->appInstance_.get();
+
+        // Wire onChange callbacks so toggling a config entry drives the app
+        if (auto* e = config_.Find("click_through"))
+        {
+            e->value = app ? app->GetIgnoreFocus() : false;
+            e->onChange = [this](bool v) {
+                auto* a = engine_->appInstance_.get();
+                if (a) a->SetIgnoreFocus(v);
+            };
+        }
+
+        if (auto* e = config_.Find("keyboard_focus"))
+        {
+            e->value = app ? app->GetKeyboardCapture() : false;
+            e->onChange = [this](bool v) {
+                auto* a = engine_->appInstance_.get();
+                if (a) a->SetKeyboardCapture(v);
+            };
+        }
+
+        if (auto* e = config_.Find("always_on_top"))
+        {
+            e->value = app ? app->GetAlwaysOnTop() : true;
+            e->onChange = [this](bool v) {
+                auto* a = engine_->appInstance_.get();
+                if (a) a->SetAlwaysOnTop(v);
+                auto* g = engine_->globals_.get();
+                if (g) g->Set(gk::prefix::APP, gk::key::ALWAYS_ON_TOP, v ? "1" : "0");
+            };
+        }
+
+        if (auto* e = config_.Find("clipboard_watch"))
+        {
+            e->value = true;
+            // No app-level side effect, PollClipboard reads this directly
+        }
+
+        if (auto* e = config_.Find("exclude_capture"))
+        {
+            e->value = app ? app->GetExcludeFromCapture() : true;
+            e->onChange = [this](bool v) {
+                auto* a = engine_->appInstance_.get();
+                if (a) a->SetExcludeFromCapture(v);
+                auto* g = engine_->globals_.get();
+                if (g) g->Set(gk::prefix::APP, gk::key::EXCLUDE_CAPTURE, v ? "1" : "0");
+            };
+        }
+
+        // Wire AppConfig into SDL2App for hotkey dispatch
+        if (app)
+        {
+            auto* sdl2app = dynamic_cast<SDL2App*>(app);
+            if (sdl2app)
+                sdl2app->SetAppConfig(&config_);
+        }
+    }
+
+    void UI::Init()
+    {
+        ui::ApplyDefaultTheme();
+
+        httpClient_ = std::make_unique<HttpClient>(engine_->threadRegistry_);
+
+        // AI chat
+        ClaudeChat::Config aiConfig;
+        const char* claudeKey = std::getenv("CLAUDE_API_KEY");
+        if (claudeKey) aiConfig.apiKey = claudeKey;
+        chat_ = std::make_unique<ClaudeChat>(*httpClient_, aiConfig);
+
+        // Env var registry
+        auto regEnv = [this](const char* key, bool secret) {
+            const char* val = std::getenv(key);
+            envOverrides_.entries[key] = {val ? val : "", false, secret};
+        };
+        regEnv("CLAUDE_API_KEY", true);
+
+        // Load overrides
+        if (engine_->globals_)
+        {
+            std::string envPath = engine_->globals_->GetWorkingFolder() + ".env";
+            envOverrides_.LoadFromFile(envPath);
+        }
+
+        // Load persisted AI settings
+        if (engine_->globals_)
+        {
+            std::string cli = engine_->globals_->Get(gk::prefix::APP, gk::key::USE_CLI);
+            if (!cli.empty())
+                chat_->SetUseCLI(cli == "1");
+        }
+
+        // Audio & Speech services
+        audioService_ = std::make_unique<AudioService>();
+        audioService_->RegisterBackend(std::make_unique<SDL2AudioCapture>());
+        audioService_->RegisterBackend(std::make_unique<WasapiCapture>());
+        audioService_->RegisterBackend(std::make_unique<MiniAudioCapture>());
+        audioService_->RegisterBackend(std::make_unique<PortAudioCapture>());
+
+        speechService_ = std::make_unique<SpeechService>(*audioService_, engine_->threadRegistry_);
+        speechService_->RegisterEngine(std::make_unique<VoskRecognizer>());
+        speechService_->RegisterEngine(std::make_unique<WhisperRecognizer>());
+
+        // Service layer: start in local/monolith mode
+        localService_ = std::make_unique<LocalAppService>();
+        activeService_ = localService_.get();
+
+        BuildContext();
+        SetupConfigCallbacks();
+
+        // Capture stream service
+        captureStream_ = std::make_unique<CaptureStream>();
+        captureStream_->SetThreadRegistry(&engine_->threadRegistry_);
+
+        // Create panels
+        dashboardPanel_      = std::make_unique<DashboardPanel>(ctx_);
+        serverLauncherPanel_ = std::make_unique<ServerLauncherPanel>(ctx_);
+        chatPanel_           = std::make_unique<ChatPanel>(ctx_, engine_->threadRegistry_, chatHistory_);
+        chatHistoryPanel_    = std::make_unique<ChatHistoryPanel>(chatHistory_);
+        keybindingPanel_     = std::make_unique<KeybindingPanel>(config_);
+        screenViewerPanel_   = std::make_unique<ScreenViewerPanel>(ctx_, *captureStream_);
+
+        // Seed clipboard sequence so current content doesn't fire on first unfocus
+        {
+            auto* sdl2app = dynamic_cast<SDL2App*>(engine_->appInstance_.get());
+            if (sdl2app)
+                lastClipboardSeq_ = sdl2app->GetPlatform().GetClipboardSequence();
+        }
+
+        spdlog::info("[UI] Initialized");
+    }
+
+    void UI::Update()
+    {
+        TickUI();
+    }
+
+    void UI::UpdateUI()
+    {
+        TickUI();
+
+        // Sync keyboard focus state from AppConfig
+        if (chatPanel_)
+        {
+            bool capture = config_.Get("keyboard_focus");
+            if (capture != chatPanel_->keyboardFocus)
+            {
+                chatPanel_->keyboardFocus = capture;
+                if (capture)
+                {
+                    showChat_ = true;
+                    ImGui::SetWindowFocus("Chat");
+                    chatPanel_->ScrollToBottom();
+                }
+            }
+        }
+
+        ShowDockSpace();
+
+        if (showChatHistory_)
+        {
+            chatHistoryPanel_->Draw(&showChatHistory_);
+            if (chatHistoryPanel_->ConversationChanged() && chatPanel_)
+                chatPanel_->ScrollToBottom();
+        }
+
+        if (showChat_)
+            chatPanel_->Draw(&showChat_);
+
+        if (showDashboard_)
+            dashboardPanel_->Draw(&showDashboard_);
+
+        if (showServerLauncher_)
+            serverLauncherPanel_->Draw(&showServerLauncher_);
+
+        if (showThreadsDebugger_)
+            ShowThreadsDebugger();
+
+        if (showStyleEditor_)
+        {
+            ImGui::Begin("Style Editor", &showStyleEditor_);
+            ImGui::ShowStyleEditor();
+            ImGui::End();
+        }
+
+        if (showOptions_)
+            ShowOptions();
+
+        if (showKeybindings_)
+            keybindingPanel_->Draw(&showKeybindings_);
+
+        if (showScreenViewer_)
+            screenViewerPanel_->Draw(&showScreenViewer_);
+
+        RenderToasts();
+    }
+
+    void UI::TickUI()
+    {
+        // Update telemetry
+        const auto& td = engine_->threadDebugInfo_;
+        telemetry_.avgFrameMs = td.updatePhaseMs + td.presentPhaseMs;
+        static auto startTime = std::chrono::steady_clock::now();
+        telemetry_.uptimeSec = std::chrono::duration<float>(
+            std::chrono::steady_clock::now() - startTime).count();
+
+        // Refresh remote service status + client list (rate-limited internally)
+        if (remoteService_ && activeService_ == remoteService_.get())
+            remoteService_->Poll();
+
+        PollClipboard();
+        PollSpeechResults();
+    }
+
+    void UI::PollClipboard()
+    {
+        if (!config_.Get("clipboard_watch") || !chatPanel_) return;
+
+        auto* app = engine_->appInstance_.get();
+        if (!app || app->HasFocus()) return;
+
+        // Use platform abstraction for clipboard access
+        auto* sdl2app = dynamic_cast<SDL2App*>(app);
+        if (!sdl2app) return;
+        auto& platform = sdl2app->GetPlatform();
+
+        // Cheap check: only open clipboard when the OS sequence number changes
+        uint32_t seq = platform.GetClipboardSequence();
+        if (seq == lastClipboardSeq_) return;
+        lastClipboardSeq_ = seq;
+
+        std::string text = platform.GetClipboardText();
+        if (text.empty() || text == lastClipboard_) return;
+
+        lastClipboard_ = text;
+        showChat_ = true;
+        chatPanel_->SetPendingInput(text);
+        spdlog::info("[UI] Clipboard text sent to chat ({} chars)", text.size());
+    }
+
+    void UI::ShowDockSpace()
+    {
+        ImGuiWindowFlags windowFlags =
+            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar |
+            ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus |
+            ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_MenuBar;
+
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImVec2 pos  = vp->WorkPos;
+        ImVec2 size = vp->WorkSize;
+
+        ImGui::SetNextWindowPos(pos);
+        ImGui::SetNextWindowSize(size);
+        ImGui::SetNextWindowViewport(vp->ID);
+
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::Begin("##DockHost", nullptr, windowFlags);
+        ImGui::PopStyleVar(3);
+
+        ShowMenuBar();
+
+        ImGuiID dockId = ImGui::GetID("MainDockSpace");
+        ImGui::DockSpace(dockId, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
+
+        if (!dockLayoutBuilt_)
+        {
+            dockLayoutBuilt_ = true;
+            ImGui::DockBuilderRemoveNode(dockId);
+            ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
+            ImGui::DockBuilderSetNodeSize(dockId, size);
+
+            ImGuiID left, right;
+            ImGui::DockBuilderSplitNode(dockId, ImGuiDir_Left, 0.3f, &left, &right);
+
+            ImGuiID leftTop, leftBottom;
+            ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 0.4f, &leftBottom, &leftTop);
+
+            ImGui::DockBuilderDockWindow("Dashboard", leftTop);
+            ImGui::DockBuilderDockWindow("Chat History", leftTop);
+            ImGui::DockBuilderDockWindow("Settings", leftBottom);
+            ImGui::DockBuilderDockWindow("Chat", right);
+            ImGui::DockBuilderFinish(dockId);
+        }
+
+        ImGui::End();
+    }
+
+    void UI::ShowMenuBar()
+    {
+        if (!ImGui::BeginMenuBar()) return;
+
+        if (ImGui::BeginMenu("View"))
+        {
+            ImGui::MenuItem("Chat",           nullptr, &showChat_);
+            ImGui::MenuItem("Chat History",   nullptr, &showChatHistory_);
+            ImGui::MenuItem("Dashboard",      nullptr, &showDashboard_);
+            ImGui::MenuItem("Server Launcher", nullptr, &showServerLauncher_);
+            ImGui::MenuItem("Screen Viewer",   nullptr, &showScreenViewer_);
+            ImGui::Separator();
+            ImGui::MenuItem("Threads Debugger", nullptr, &showThreadsDebugger_);
+            ImGui::MenuItem("Style Editor",     nullptr, &showStyleEditor_);
+            ImGui::Separator();
+            ImGui::MenuItem("Settings",         nullptr, &showOptions_);
+            ImGui::MenuItem("Keybindings",      nullptr, &showKeybindings_);
+            ImGui::EndMenu();
+        }
+
+        // Right-aligned info — build status from config toggles
+        float fps = telemetry_.avgFrameMs > 0.f ? 1000.f / telemetry_.avgFrameMs : 0.f;
+        char info[192];
+        std::string status;
+
+        bool kbFocus    = config_.Get("keyboard_focus");
+        bool passthrough = config_.Get("click_through");
+
+        if (kbFocus)
+        {
+            auto* e = config_.Find("keyboard_focus");
+            status += "KB FOCUS (" + (e ? e->keyLabel : "?") + ") | ";
+        }
+        if (passthrough)
+        {
+            auto* e = config_.Find("click_through");
+            status += "CLICK-THROUGH (" + (e ? e->keyLabel : "?") + ") | ";
+        }
+
+        snprintf(info, sizeof(info), "%s%.0f FPS | %.1f ms", status.c_str(), fps, telemetry_.avgFrameMs);
+        float textW = ImGui::CalcTextSize(info).x;
+        ImGui::SameLine(ImGui::GetWindowWidth() - textW - 16.f);
+        if (passthrough || kbFocus)
+            ImGui::TextColored(ImVec4(0.85f, 0.20f, 0.20f, 1.f), "%s", info);
+        else
+            ImGui::TextDisabled("%s", info);
+
+        ImGui::EndMenuBar();
+    }
+
+    void UI::ShowOptions()
+    {
+        ImGui::Begin("Settings", &showOptions_);
+
+        auto* app = engine_->appInstance_.get();
+        auto* g   = ctx_.engine ? ctx_.engine->globals_.get() : nullptr;
+
+        if (g)
+            ImGui::Text("Working Folder: %s", g->GetWorkingFolder().c_str());
+
+        ImGui::Separator();
+
+        if (app)
+        {
+            // Opacity
+            float opacity = app->GetOpacity();
+            if (ImGui::SliderFloat("Window Opacity", &opacity, 0.1f, 1.0f, "%.2f"))
+            {
+                app->SetOpacity(opacity);
+                if (g)
+                    g->Set(gk::prefix::APP, gk::key::OPACITY, std::to_string(opacity));
+            }
+        }
+
+        ImGui::Separator();
+
+        // All config toggles rendered automatically
+        if (ImGui::CollapsingHeader("Controls", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            for (auto& entry : config_.All())
+            {
+                ImGui::PushID(entry.id.c_str());
+                std::string label = entry.displayName;
+                if (entry.vkKey != 0)
+                    label += " (" + entry.keyLabel + ")";
+
+                if (ImGui::Checkbox(label.c_str(), &entry.value))
+                {
+                    if (entry.onChange) entry.onChange(entry.value);
+                }
+                if (!entry.tooltip.empty())
+                {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(?)");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", entry.tooltip.c_str());
+                }
+                ImGui::PopID();
+            }
+        }
+
+        ImGui::Separator();
+
+        // AI Backend
+        if (ImGui::CollapsingHeader("AI Backend", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            if (ctx_.chat)
+            {
+                bool useCLI = ctx_.chat->GetUseCLI();
+                if (ImGui::Checkbox("Use Claude Code CLI", &useCLI))
+                {
+                    ctx_.chat->SetUseCLI(useCLI);
+                    if (g)
+                        g->Set(gk::prefix::APP, gk::key::USE_CLI, useCLI ? "1" : "0");
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("(?)");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Uses the 'claude' CLI instead of the API.\nRequires Claude Code CLI installed and authenticated.");
+
+                if (!useCLI)
+                {
+                    bool envChanged = false;
+                    for (auto& [key, entry] : envOverrides_.entries)
+                    {
+                        ImGui::PushID(key.c_str());
+
+                        // Use the entry value directly as the edit buffer
+                        std::string current = envOverrides_.Get(key);
+                        if (!entry.overridden)
+                            entry.value = current;
+
+                        ImGuiInputTextFlags flags = ImGuiInputTextFlags_None;
+                        if (entry.isSecret)
+                            flags |= ImGuiInputTextFlags_Password;
+
+                        if (ImGui::InputText(key.c_str(), &entry.value, flags))
+                        {
+                            entry.overridden = true;
+                            envChanged = true;
+                        }
+
+                        ImGui::PopID();
+                    }
+
+                    if (envChanged)
+                    {
+                        auto it = envOverrides_.entries.find("CLAUDE_API_KEY");
+                        if (it != envOverrides_.entries.end() && ctx_.chat)
+                            ctx_.chat->SetApiKey(envOverrides_.Get("CLAUDE_API_KEY"));
+
+                        if (ctx_.saveEnv)
+                            ctx_.saveEnv();
+                    }
+                }
+            }
+        }
+
+        ImGui::Separator();
+
+        // Audio & Speech settings with live status
+        if (audioService_ && speechService_)
+            ShowAudioSpeechSettings();
+
+        ImGui::Separator();
+
+        // Screen Capture & Streaming
+        if (captureStream_)
+            ShowStreamSettings();
+
+        ImGui::Separator();
+        ImGui::TextDisabled("Settings are saved automatically.");
+        ImGui::End();
+    }
+
+    void UI::ShowThreadsDebugger()
+    {
+        ImGui::Begin("Threads Debugger", &showThreadsDebugger_);
+
+        auto& td = engine_->threadDebugInfo_;
+        float avail = ImGui::GetContentRegionAvail().x;
+
+        DrawChannelTimingsTable(td, avail);
+        ImGui::Spacing();
+        DrawFrameTimeline(td, avail);
+        ImGui::Spacing();
+        DrawHistoryPlots(td, td.historyOffset, avail);
+
+        ImGui::Separator();
+
+        // Thread pool status
+        auto status = engine_->threadRegistry_.GetStatus();
+        ImGui::Text("Worker threads: %zu", status.size());
+        for (auto& info : status)
+        {
+            const char* stateStr = "?";
+            switch (info.state)
+            {
+                case WorkerThread::State::Idle:     stateStr = "Idle"; break;
+                case WorkerThread::State::Running:  stateStr = "Running"; break;
+                case WorkerThread::State::Stopping: stateStr = "Stopping"; break;
+                case WorkerThread::State::Stopped:  stateStr = "Stopped"; break;
+            }
+            ImGui::BulletText("%s [%s] iter=%lld last=%.2fms",
+                              info.name.c_str(), stateStr,
+                              (long long)info.iterations, info.lastDurationMs);
+        }
+
+        ImGui::End();
+    }
+
+    void UI::DrawChannelTimingsTable(const ThreadDebugInfo& td, float /*avail*/)
+    {
+        if (ImGui::BeginTable("##timings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+        {
+            ImGui::TableSetupColumn("Channel");
+            ImGui::TableSetupColumn("Duration (ms)");
+            ImGui::TableSetupColumn("Mode");
+            ImGui::TableHeadersRow();
+
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::Text("Main");
+            ImGui::TableNextColumn(); ImGui::Text("%.2f", td.mainThread.durationMs);
+            ImGui::TableNextColumn(); ImGui::Text("%s", td.mainThread.async ? "Async" : "Sync");
+
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::Text("Rendering");
+            ImGui::TableNextColumn(); ImGui::Text("%.2f", td.rendering.durationMs);
+            ImGui::TableNextColumn(); ImGui::Text("%s", td.rendering.async ? "Async" : "Sync");
+
+            ImGui::EndTable();
+        }
+    }
+
+    void UI::DrawFrameTimeline(const ThreadDebugInfo& td, float avail)
+    {
+        float totalMs = td.updatePhaseMs + td.presentPhaseMs;
+        if (totalMs <= 0.f) return;
+
+        float updateFrac  = td.updatePhaseMs / totalMs;
+
+        ImVec2 cursor = ImGui::GetCursorScreenPos();
+        float barH = 18.f;
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(cursor, ImVec2(cursor.x + avail * updateFrac, cursor.y + barH),
+                          IM_COL32(80, 150, 230, 200));
+        dl->AddRectFilled(ImVec2(cursor.x + avail * updateFrac, cursor.y),
+                          ImVec2(cursor.x + avail, cursor.y + barH),
+                          IM_COL32(230, 150, 80, 200));
+
+        char label[64];
+        snprintf(label, sizeof(label), "Update %.1fms | Present %.1fms (Total %.1fms)",
+                 td.updatePhaseMs, td.presentPhaseMs, totalMs);
+        dl->AddText(ImVec2(cursor.x + 4, cursor.y + 2), IM_COL32(255, 255, 255, 220), label);
+
+        ImGui::Dummy(ImVec2(avail, barH + 4));
+    }
+
+    void UI::DrawHistoryPlots(const ThreadDebugInfo& td, int off, float /*avail*/)
+    {
+        ImGui::PlotLines("Main##hist", td.mainThreadHistory.data(),
+                         (int)td.mainThreadHistory.size(), off, nullptr, 0.f, 16.f, ImVec2(0, 40));
+        ImGui::PlotLines("Render##hist", td.renderingHistory.data(),
+                         (int)td.renderingHistory.size(), off, nullptr, 0.f, 16.f, ImVec2(0, 40));
+        ImGui::PlotLines("Frame##hist", td.frameHistory.data(),
+                         (int)td.frameHistory.size(), off, nullptr, 0.f, 33.3f, ImVec2(0, 40));
+    }
+
+    void UI::PushToast(const std::string& msg, const ImVec4& color, float duration)
+    {
+        toasts_.push_back({msg, color, duration, duration});
+    }
+
+    void UI::RenderToasts()
+    {
+        if (toasts_.empty()) return;
+
+        float dt = ImGui::GetIO().DeltaTime;
+        float y  = 60.f;
+        float padX = 16.f;
+
+        for (int i = (int)toasts_.size() - 1; i >= 0; --i)
+        {
+            auto& t = toasts_[i];
+            t.lifetime -= dt;
+            if (t.lifetime <= 0.f) continue;
+
+            float alpha = std::min(t.lifetime, 1.f);
+            ImGui::SetNextWindowBgAlpha(0.85f * alpha);
+            ImGui::SetNextWindowPos(ImVec2(padX, y));
+
+            char id[32];
+            snprintf(id, sizeof(id), "##toast%d", i);
+            ImGui::Begin(id, nullptr,
+                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking);
+
+            ImVec4 col = t.color;
+            col.w *= alpha;
+            ImGui::TextColored(col, "%s", t.message.c_str());
+            y += ImGui::GetWindowHeight() + 4.f;
+            ImGui::End();
+        }
+
+        toasts_.erase(
+            std::remove_if(toasts_.begin(), toasts_.end(),
+                [](const Toast& t) { return t.lifetime <= 0.f; }),
+            toasts_.end());
+    }
+
+    void UI::ShowStreamSettings()
+    {
+        if (!ImGui::CollapsingHeader("Screen Capture & Streaming"))
+            return;
+
+        auto cfg = captureStream_->GetConfig();
+        bool changed = false;
+
+        // Video codec
+        const char* codecLabels[] = { "JPEG", "H.264" };
+        int codecIdx = static_cast<int>(cfg.videoCodec);
+        if (ImGui::Combo("Video Codec", &codecIdx, codecLabels, 2))
+        {
+            cfg.videoCodec = static_cast<VideoCodec>(codecIdx);
+            changed = true;
+        }
+
+        // H.264 backend (only relevant when H264 selected)
+        if (cfg.videoCodec == VideoCodec::H264)
+        {
+            const char* backendLabels[] = { "Media Foundation", "OpenH264" };
+            int backendIdx = static_cast<int>(cfg.h264Backend);
+            if (ImGui::Combo("H.264 Backend", &backendIdx, backendLabels, 2))
+            {
+                cfg.h264Backend = static_cast<H264Backend>(backendIdx);
+                changed = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Media Foundation: uses GPU (NVENC/AMF/QSV) then Windows SW encoder.\n"
+                                  "OpenH264: Cisco pure software encoder, no GPU needed.");
+        }
+
+        // Capture backend
+        const char* captureLabels[] = { "DXGI", "GDI" };
+        int captureIdx = (captureStream_->GetBackendName() == "GDI") ? 1 : 0;
+        if (ImGui::Combo("Capture Backend", &captureIdx, captureLabels, 2))
+        {
+            captureStream_->SetBackend(captureIdx == 0 ? "DXGI" : "GDI");
+        }
+
+        // FPS
+        if (ImGui::SliderInt("Target FPS", &cfg.targetFps, 1, 60))
+            changed = true;
+
+        // Quality (JPEG)
+        if (cfg.videoCodec == VideoCodec::JPEG)
+        {
+            if (ImGui::SliderInt("JPEG Quality", &cfg.jpegQuality, 10, 100))
+                changed = true;
+        }
+
+        // Scale
+        if (ImGui::SliderFloat("Scale", &cfg.scaleFactor, 0.1f, 1.0f, "%.2f"))
+            changed = true;
+
+        // Screen / Audio toggles
+        if (ImGui::Checkbox("Screen Capture", &cfg.screenEnabled))
+            changed = true;
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Audio Capture", &cfg.audioEnabled))
+            changed = true;
+
+        // Region capture
+        if (ImGui::Checkbox("Region Capture", &cfg.regionCapture))
+            changed = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("When zoomed in, capture only the visible\n"
+                              "viewport rect at higher quality.");
+
+        if (changed)
+            captureStream_->SetConfig(cfg);
+    }
+
+    void UI::PollSpeechResults()
+    {
+        if (!speechService_ || !chatPanel_) return;
+        if (speechService_->HasResult())
+        {
+            std::string text = speechService_->ConsumeResult();
+            if (!text.empty())
+            {
+                chatPanel_->AppendToInput(text);
+                showChat_ = true;
+            }
+        }
+    }
+
+    void UI::ShowAudioSpeechSettings()
+    {
+        // ---- Audio Capture ----
+        if (ImGui::CollapsingHeader("Audio Capture", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            auto info = audioService_->GetInfo();
+
+            // Status indicator
+            ImVec4 stateColor;
+            const char* stateLabel;
+            switch (info.state) {
+                case AudioBackendState::Capturing:
+                    stateColor = ui::kColorConnected; stateLabel = "CAPTURING"; break;
+                case AudioBackendState::Error:
+                    stateColor = ui::kColorError; stateLabel = "ERROR"; break;
+                case AudioBackendState::Unavailable:
+                    stateColor = ui::kColorDisabled; stateLabel = "UNAVAILABLE"; break;
+                default:
+                    stateColor = ui::kColorNeutral; stateLabel = "IDLE"; break;
+            }
+            ImGui::TextColored(stateColor, "[%s]", stateLabel);
+            ImGui::SameLine();
+            ImGui::Text("Backend: %s", info.backendName.c_str());
+
+            if (info.state == AudioBackendState::Capturing)
+            {
+                ImGui::SameLine();
+                // Level meter
+                float normalizedLevel = (info.levelDb + 60.f) / 60.f;
+                if (normalizedLevel < 0.f) normalizedLevel = 0.f;
+                if (normalizedLevel > 1.f) normalizedLevel = 1.f;
+                ImGui::ProgressBar(normalizedLevel, ImVec2(80, 14), "");
+                ImGui::SameLine();
+                ImGui::Text("%.0f dB | %s", info.levelDb, info.deviceName.c_str());
+            }
+
+            if (!info.error.empty())
+                ImGui::TextColored(ui::kColorError, "  %s", info.error.c_str());
+
+            // Backend selector
+            auto backendNames = audioService_->AvailableBackendNames();
+            if (!backendNames.empty())
+            {
+                std::string current = audioService_->ActiveBackendName();
+                if (ImGui::BeginCombo("Audio Backend", current.c_str()))
+                {
+                    for (auto& name : backendNames)
+                    {
+                        bool selected = (name == current);
+                        if (ImGui::Selectable(name.c_str(), selected))
+                        {
+                            audioService_->StopCapture();
+                            audioService_->SetActiveBackend(name);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            // Device selector
+            auto devices = audioService_->EnumerateDevices();
+            if (!devices.empty())
+            {
+                std::string currentDev;
+                if (selectedAudioDevice_ == IAudioCapture::kCaptureAllDevices)
+                    currentDev = "All Devices";
+                else if (selectedAudioDevice_ < 0)
+                    currentDev = "Default";
+                else
+                {
+                    for (auto& d : devices)
+                        if (d.index == selectedAudioDevice_)
+                        {
+                            currentDev = d.name;
+                            if (d.isLoopback) currentDev += " (Output)";
+                        }
+                    if (currentDev.empty()) currentDev = "Default";
+                }
+
+                if (ImGui::BeginCombo("Capture Device", currentDev.c_str()))
+                {
+                    if (ImGui::Selectable("Default", selectedAudioDevice_ == -1))
+                    {
+                        selectedAudioDevice_ = -1;
+                        audioService_->SetSelectedDevice(-1);
+                    }
+                    if (ImGui::Selectable("All Devices", selectedAudioDevice_ == IAudioCapture::kCaptureAllDevices))
+                    {
+                        selectedAudioDevice_ = IAudioCapture::kCaptureAllDevices;
+                        audioService_->SetSelectedDevice(IAudioCapture::kCaptureAllDevices);
+                    }
+
+                    // Input devices section
+                    bool hasInputs = false, hasOutputs = false;
+                    for (auto& d : devices)
+                    {
+                        if (!d.isLoopback) hasInputs = true;
+                        else hasOutputs = true;
+                    }
+
+                    if (hasInputs)
+                    {
+                        ImGui::Separator();
+                        ImGui::TextColored(ui::kColorNeutral, "-- Inputs --");
+                        for (auto& d : devices)
+                        {
+                            if (d.isLoopback) continue;
+                            std::string label = d.name;
+                            if (d.isDefault) label += " *";
+                            if (ImGui::Selectable(label.c_str(), d.index == selectedAudioDevice_))
+                            {
+                                selectedAudioDevice_ = d.index;
+                                audioService_->SetSelectedDevice(d.index);
+                            }
+                        }
+                    }
+
+                    if (hasOutputs)
+                    {
+                        ImGui::Separator();
+                        ImGui::TextColored(ui::kColorNeutral, "-- Outputs (Loopback) --");
+                        for (auto& d : devices)
+                        {
+                            if (!d.isLoopback) continue;
+                            std::string label = d.name;
+                            if (d.isDefault) label += " *";
+                            if (ImGui::Selectable(label.c_str(), d.index == selectedAudioDevice_))
+                            {
+                                selectedAudioDevice_ = d.index;
+                                audioService_->SetSelectedDevice(d.index);
+                            }
+                        }
+                    }
+
+                    ImGui::EndCombo();
+                }
+            }
+
+            // All backends status
+            if (ImGui::TreeNode("All Backends"))
+            {
+                for (auto& b : audioService_->GetBackends())
+                {
+                    auto bInfo = b->GetInfo();
+                    ImVec4 col = b->IsAvailable() ? ui::kColorConnected : ui::kColorDisabled;
+                    ImGui::TextColored(col, "  %s: %s",
+                        b->Name().c_str(),
+                        b->IsAvailable() ? "Available" : bInfo.error.c_str());
+                }
+                ImGui::TreePop();
+            }
+        }
+
+        ImGui::Separator();
+
+        // ---- Speech Recognition ----
+        if (ImGui::CollapsingHeader("Speech Recognition", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            auto status = speechService_->GetStatus();
+
+            // Status indicator
+            ImVec4 stateColor;
+            const char* stateLabel;
+            switch (status.state) {
+                case SpeechServiceState::Listening:
+                    stateColor = ui::kColorConnected; stateLabel = "LISTENING"; break;
+                case SpeechServiceState::Processing:
+                    stateColor = ui::kColorActive; stateLabel = "PROCESSING"; break;
+                case SpeechServiceState::Error:
+                    stateColor = ui::kColorError; stateLabel = "ERROR"; break;
+                default:
+                    stateColor = ui::kColorNeutral; stateLabel = "IDLE"; break;
+            }
+            ImGui::TextColored(stateColor, "[%s]", stateLabel);
+            ImGui::SameLine();
+            ImGui::Text("Engine: %s", speechService_->ActiveEngineName().c_str());
+
+            if (!status.partialText.empty())
+            {
+                ImGui::TextColored(ui::kColorNeutral, "  Hearing: \"%s\"", status.partialText.c_str());
+            }
+
+            if (!status.error.empty())
+                ImGui::TextColored(ui::kColorError, "  %s", status.error.c_str());
+
+            // Recognition latency
+            if (status.totalRecognitions > 0)
+            {
+                ImGui::TextColored(ui::kColorNeutral,
+                    "  Last: %s | Avg: %s | Count: %d",
+                    Stopwatch::FormatElapsed(status.lastRecognitionMs).c_str(),
+                    Stopwatch::FormatElapsed(status.avgRecognitionMs).c_str(),
+                    status.totalRecognitions);
+            }
+
+            // Engine selector
+            auto engineNames = speechService_->AvailableEngineNames();
+            if (!engineNames.empty())
+            {
+                std::string current = speechService_->ActiveEngineName();
+                if (ImGui::BeginCombo("STT Engine", current.c_str()))
+                {
+                    for (auto& name : engineNames)
+                    {
+                        bool selected = (name == current);
+                        if (ImGui::Selectable(name.c_str(), selected))
+                        {
+                            speechService_->StopListening();
+                            speechService_->SetActiveEngine(name);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            else
+            {
+                ImGui::TextColored(ui::kColorWarning,
+                    "No STT engines available. Install Vosk or Whisper.cpp.");
+            }
+
+            // Model selector
+            auto models = speechService_->EnumerateModels();
+            if (!models.empty())
+            {
+                // Show just folder names, store full paths
+                std::string currentModel = status.modelName.empty() ? "(auto)" : status.modelName;
+                if (ImGui::BeginCombo("Model", currentModel.c_str()))
+                {
+                    for (auto& modelPath : models)
+                    {
+                        namespace fs = std::filesystem;
+                        std::string name = fs::path(modelPath).filename().string();
+                        bool selected = (name == currentModel);
+                        if (ImGui::Selectable(name.c_str(), selected))
+                        {
+                            speechService_->SwitchModel(modelPath);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            // Start/Stop button
+            if (speechService_->IsListening())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.2f, 0.2f, 1.f));
+                if (ImGui::Button("Stop Listening"))
+                    speechService_->StopListening();
+                ImGui::PopStyleColor();
+            }
+            else
+            {
+                bool canListen = !speechService_->AvailableEngineNames().empty();
+                if (!canListen) ImGui::BeginDisabled();
+                if (ImGui::Button("Start Listening"))
+                    speechService_->StartListening();
+                if (!canListen) ImGui::EndDisabled();
+            }
+
+            // All engines status
+            if (ImGui::TreeNode("All Engines"))
+            {
+                for (auto& e : speechService_->GetEngines())
+                {
+                    auto eInfo = e->GetInfo();
+                    ImVec4 col = e->IsAvailable() ? ui::kColorConnected : ui::kColorDisabled;
+                    ImGui::TextColored(col, "  %s: %s",
+                        e->Name().c_str(),
+                        e->IsAvailable() ? "Available" : eInfo.error.c_str());
+                }
+                ImGui::TreePop();
+            }
+        }
+    }
+
+} // namespace eighty

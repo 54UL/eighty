@@ -1,0 +1,9 @@
+**/.idea/
+**/.claude/
+
+# Build outputs
+**/cmake-build-*/
+**/build/
+/src/Core/external/
+/config/models/vosk/
+/config/fonts/
