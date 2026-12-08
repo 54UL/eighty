@@ -9,9 +9,12 @@
 #include <functional>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
+#include <chrono>
 
 #ifdef _WIN32
 #include <App/Win32PlatformWindow.hpp>
+#include <SDL_syswm.h>
 #endif
 
 #include <imgui.h>
@@ -35,6 +38,30 @@ namespace eighty
         SDL_Window* sdlWin = static_cast<SDL_Window*>(vp->PlatformHandle);
         if (sdlWin)
             SDL_SetWindowBordered(sdlWin, SDL_TRUE);
+
+#ifdef _WIN32
+        // Set Win32 owner so child viewports (popups, combos, tooltips) stay
+        // above their parent window and inherit its z-order behavior.
+        // The SDL2 backend doesn't do this (the native Win32 backend does).
+        HWND childHwnd = (HWND)vp->PlatformHandleRaw;
+        HWND parentHwnd = nullptr;
+        if (ImGuiViewport* parentVp = ImGui::FindViewportByID(vp->ParentViewportId))
+            parentHwnd = (HWND)parentVp->PlatformHandleRaw;
+        if (childHwnd && parentHwnd)
+        {
+            ::SetWindowLongPtr(childHwnd, GWLP_HWNDPARENT, (LONG_PTR)parentHwnd);
+
+            // Inherit topmost state from parent
+            if (::GetWindowLong(parentHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                ::SetWindowPos(childHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+            // Inherit exclude-from-capture
+            DWORD affinity = 0;
+            if (::GetWindowDisplayAffinity(parentHwnd, &affinity) && affinity != WDA_NONE)
+                ::SetWindowDisplayAffinity(childHwnd, affinity);
+        }
+#endif
     }
 
     SDL2App::SDL2App(const char * windowTitle, bool enableTrayIcon)
@@ -164,7 +191,7 @@ namespace eighty
                     SetResolution(std::atoi(rw.c_str()), std::atoi(rh.c_str()));
 
                 std::string ft = globals->Get(gk::prefix::APP, gk::key::FPS_TARGET);
-                if (!ft.empty()) fpsTarget_ = std::atoi(ft.c_str());
+                if (!ft.empty()) fpsTarget_ = std::max(144, std::atoi(ft.c_str()));
 
                 std::string op = globals->Get(gk::prefix::APP, gk::key::OPACITY);
                 if (!op.empty()) SetOpacity(std::stof(op));
@@ -331,6 +358,10 @@ namespace eighty
         // Calculate delta time
         uint32_t prevTicks =  SDL_GetTicks();
         uint32_t currentTicks = prevTicks;
+
+        using HiClock = std::chrono::steady_clock;
+        auto frameStartHi = HiClock::now();
+
         while (this->IsRunning())
         {
             currentTicks = SDL_GetTicks();
@@ -371,14 +402,21 @@ namespace eighty
 
             prevTicks = currentTicks;
 
-            // FPS limiter (when vsync is off and target is set)
-            if (fpsTarget_ > 0 && !vsync_)
+            // FPS limiter — sleep the full remaining budget, no spin-wait.
+            if (fpsTarget_ > 0)
             {
-                uint32_t frameMs = SDL_GetTicks() - currentTicks;
-                uint32_t targetMs = 1000u / (uint32_t)fpsTarget_;
-                if (frameMs < targetMs)
-                    SDL_Delay(targetMs - frameMs);
+                auto targetDur = std::chrono::microseconds(1'000'000 / fpsTarget_);
+                auto deadline  = frameStartHi + targetDur;
+                auto remaining = deadline - HiClock::now();
+                if (remaining > std::chrono::microseconds(0))
+                    std::this_thread::sleep_for(remaining);
             }
+
+            // Track wall-clock frame time for FPS display
+            auto now = HiClock::now();
+            float wallMs = std::chrono::duration<float, std::milli>(now - frameStartHi).count();
+            wallFrameMs_ = wallFrameMs_ * 0.95f + wallMs * 0.05f;  // EMA smoothing
+            frameStartHi = now;
         }
         return 0;
     }
@@ -562,7 +600,7 @@ namespace eighty
 
     void SDL2App::SetFPSTarget(int fps)
     {
-        fpsTarget_ = fps;
+        fpsTarget_ = std::max(144, fps);
     }
 
     int SDL2App::GetFPSTarget() const

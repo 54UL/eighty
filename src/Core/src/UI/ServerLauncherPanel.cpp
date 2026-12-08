@@ -91,6 +91,11 @@ namespace eighty
         return cmd;
     }
 
+    void ServerLauncherPanel::Launch()
+    {
+        LaunchServer();
+    }
+
     void ServerLauncherPanel::LaunchServer()
     {
         if (running_.load()) return;

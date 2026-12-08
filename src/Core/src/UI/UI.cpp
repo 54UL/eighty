@@ -103,6 +103,14 @@ namespace eighty
                     spdlog::error("[UI] Failed to save .env to {}", envPath);
             }
         };
+
+        ctx_.launchServer = [this]() {
+            if (serverLauncherPanel_ && !serverLauncherPanel_->IsRunning())
+            {
+                showServerLauncher_ = true;
+                serverLauncherPanel_->Launch();
+            }
+        };
     }
 
     void UI::SetupConfigCallbacks()
@@ -433,32 +441,65 @@ namespace eighty
             ImGui::EndMenu();
         }
 
-        // Right-aligned info — build status from config toggles
-        float fps = telemetry_.avgFrameMs > 0.f ? 1000.f / telemetry_.avgFrameMs : 0.f;
-        char info[192];
-        std::string status;
+        // Right-aligned status bar: colored labels separated by " | " then FPS
+        struct StatusPart { char text[48]; ImVec4 color; };
+        StatusPart parts[10];
+        int n = 0;
 
-        bool kbFocus    = config_.Get("keyboard_focus");
-        bool passthrough = config_.Get("click_through");
-
-        if (kbFocus)
-        {
-            auto* e = config_.Find("keyboard_focus");
-            status += "KB FOCUS (" + (e ? e->keyLabel : "?") + ") | ";
-        }
-        if (passthrough)
+        if (config_.Get("click_through"))
         {
             auto* e = config_.Find("click_through");
-            status += "CLICK-THROUGH (" + (e ? e->keyLabel : "?") + ") | ";
+            snprintf(parts[n].text, 48, "PASSTHRU(%s)", e ? e->keyLabel.c_str() : "?");
+            parts[n++].color = ui::kColorError;
+        }
+        if (config_.Get("keyboard_focus"))
+        {
+            auto* e = config_.Find("keyboard_focus");
+            snprintf(parts[n].text, 48, "KB(%s)", e ? e->keyLabel.c_str() : "?");
+            parts[n++].color = ui::kColorError;
+        }
+        if (config_.Get("clipboard_watch"))
+        {
+            snprintf(parts[n].text, 48, "CLIP");
+            parts[n++].color = ui::kColorWarning;
+        }
+        if (config_.Get("always_on_top"))
+        {
+            snprintf(parts[n].text, 48, "TOP");
+            parts[n++].color = ui::kColorNeutral;
+        }
+        if (ctx_.remoteService && ctx_.remoteService->IsConnected())
+        {
+            snprintf(parts[n].text, 48, "NET");
+            parts[n++].color = ui::kColorConnected;
+        }
+        if (ctx_.processingMode && *ctx_.processingMode == ProcessingMode::Remote)
+        {
+            snprintf(parts[n].text, 48, "REM");
+            parts[n++].color = ui::kColorMonitoring;
         }
 
-        snprintf(info, sizeof(info), "%s%.0f FPS | %.1f ms", status.c_str(), fps, telemetry_.avgFrameMs);
-        float textW = ImGui::CalcTextSize(info).x;
-        ImGui::SameLine(ImGui::GetWindowWidth() - textW - 16.f);
-        if (passthrough || kbFocus)
-            ImGui::TextColored(ImVec4(0.85f, 0.20f, 0.20f, 1.f), "%s", info);
-        else
-            ImGui::TextDisabled("%s", info);
+        // FPS from smoothed wall-clock time
+        auto* app = engine_->appInstance_.get();
+        float wallMs = app ? app->GetWallFrameMs() : 0.f;
+        float fps = wallMs > 0.1f ? 1000.f / wallMs : 0.f;
+        char fpsText[32];
+        snprintf(fpsText, sizeof(fpsText), "%4.0f FPS  %5.1f ms", fps, wallMs);
+
+        // Measure total width
+        float sepW = ImGui::CalcTextSize("  ").x;
+        float totalW = ImGui::CalcTextSize(fpsText).x;
+        for (int i = 0; i < n; i++)
+            totalW += ImGui::CalcTextSize(parts[i].text).x + sepW;
+
+        ImGui::SameLine(ImGui::GetWindowWidth() - totalW - 10.f);
+
+        for (int i = 0; i < n; i++)
+        {
+            ImGui::TextColored(parts[i].color, "%s", parts[i].text);
+            ImGui::SameLine(0, sepW);
+        }
+        ImGui::TextDisabled("%s", fpsText);
 
         ImGui::EndMenuBar();
     }
@@ -573,20 +614,24 @@ namespace eighty
 
         ImGui::Separator();
 
-        // Audio & Speech settings with live status
-        if (audioService_ && speechService_)
+        bool isHost = !ctx_.processingMode || *ctx_.processingMode == ProcessingMode::Local;
+
+        // Audio Capture & Speech — only relevant for host (captures mic)
+        if (isHost && audioService_ && speechService_)
             ShowAudioSpeechSettings();
 
-        ImGui::Separator();
+        if (isHost)
+            ImGui::Separator();
 
-        // Audio Playback settings
-        if (playbackService_)
+        // Audio Playback — only relevant for receiver (remote viewer)
+        if (!isHost && playbackService_)
             ShowAudioPlaybackSettings();
 
-        ImGui::Separator();
+        if (!isHost)
+            ImGui::Separator();
 
-        // Screen Capture & Streaming
-        if (captureStream_)
+        // Screen Capture & Streaming — only relevant for host (sharer)
+        if (isHost && captureStream_)
             ShowStreamSettings();
 
         ImGui::Separator();
@@ -831,10 +876,9 @@ namespace eighty
         if (info.state == AudioPlaybackState::Playing)
         {
             ImGui::SameLine();
-            float normalizedLevel = (info.levelDb + 60.f) / 60.f;
-            if (normalizedLevel < 0.f) normalizedLevel = 0.f;
-            if (normalizedLevel > 1.f) normalizedLevel = 1.f;
-            ImGui::ProgressBar(normalizedLevel, ImVec2(80, 14), "");
+            float rawLevel = std::clamp((info.levelDb + 60.f) / 60.f, 0.f, 1.f);
+            smoothedPlaybackLevel_ = smoothedPlaybackLevel_ * 0.85f + rawLevel * 0.15f;
+            ImGui::ProgressBar(smoothedPlaybackLevel_, ImVec2(80, 14), "");
             ImGui::SameLine();
             ImGui::Text("%.0f dB | %s", info.levelDb, info.deviceName.c_str());
         }
@@ -900,10 +944,10 @@ namespace eighty
             }
         }
 
-        // Volume slider
-        float volume = playbackService_->GetVolume();
-        if (ImGui::SliderFloat("Playback Volume", &volume, 0.f, 1.f, "%.0f%%"))
-            playbackService_->SetVolume(volume);
+        // Volume slider (0-100)
+        int volPct = static_cast<int>(playbackService_->GetVolume() * 100.f + 0.5f);
+        if (ImGui::SliderInt("Playback Volume", &volPct, 0, 100, "%d%%"))
+            playbackService_->SetVolume(volPct / 100.f);
 
         // Test audio button
         if (!playbackService_->IsPlaying())

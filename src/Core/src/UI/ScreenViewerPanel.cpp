@@ -180,7 +180,6 @@ namespace eighty
         DrawToolbar();
         UpdateTexture();
         DrawViewer();
-        DrawAudioControls();
         DrawStats();
 
         ImGui::End();
@@ -259,6 +258,48 @@ namespace eighty
             ImGui::SameLine(0, 4);
             ImGui::Text("%.0f%%", zoom_ * 100.0f);
 
+            // Audio controls (inline in toolbar when receiving)
+            if (playback_ && receiving_)
+            {
+                ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
+
+                // Mute toggle
+                if (ImGui::SmallButton(playbackMuted_ ? "Unmute" : "Mute"))
+                {
+                    playbackMuted_ = !playbackMuted_;
+                    playback_->SetVolume(playbackMuted_ ? 0.f : playbackVolume_);
+                }
+
+                // Volume slider (0-100)
+                ImGui::SameLine(0, 4);
+                int volPct = static_cast<int>(playbackVolume_ * 100.f + 0.5f);
+                ImGui::SetNextItemWidth(80);
+                if (ImGui::SliderInt("##Vol", &volPct, 0, 100, "%d%%"))
+                {
+                    playbackVolume_ = volPct / 100.f;
+                    if (!playbackMuted_)
+                        playback_->SetVolume(playbackVolume_);
+                }
+
+                // Volume level indicator (always visible when receiving)
+                ImGui::SameLine(0, 4);
+                auto info = playback_->GetInfo();
+                if (playbackMuted_ || volPct == 0)
+                {
+                    ImGui::TextDisabled("MUTE");
+                }
+                else if (info.state == AudioPlaybackState::Playing)
+                {
+                    float level = std::clamp((info.levelDb + 60.f) / 60.f, 0.f, 1.f);
+                    smoothedLevel_ = smoothedLevel_ * 0.8f + level * 0.2f;
+                    ImGui::ProgressBar(smoothedLevel_, ImVec2(40, ImGui::GetFrameHeight()), "");
+                }
+                else
+                {
+                    ImGui::ProgressBar(0.f, ImVec2(40, ImGui::GetFrameHeight()), "");
+                }
+            }
+
             // Settings button (host always, or any role if 2-way)
             if (CanShare())
             {
@@ -314,7 +355,8 @@ namespace eighty
     void ScreenViewerPanel::UpdateTexture()
     {
         CaptureStream& display = DisplayStream();
-        uint32_t currentSeq = display.GetFrameSeq();
+        // Use decodedSeq: only advances after async decode completes (not on compressed arrival)
+        uint32_t currentSeq = display.GetDecodedSeq();
         if (currentSeq == lastFrameSeq_) return;
 
         auto now = std::chrono::steady_clock::now();
@@ -331,17 +373,17 @@ namespace eighty
         }
 
         int w = 0, h = 0;
-        std::vector<uint8_t> rgb = display.GetLatestRawRGB(w, h);
+        // Swap-based: reuses rgbBuf_ allocation, avoids ~6MB copy per frame
+        size_t got = display.GetLatestRawRGBInto(rgbBuf_, w, h);
 
-        if (rgb.empty())
+        if (got == 0)
         {
             CompressedFrame frame = display.GetLatestFrame();
             if (frame.data.empty() || frame.width == 0 || frame.height == 0) return;
             if (frame.codec == VideoCodec::JPEG)
-                rgb = jpeg::Decode(frame.data.data(), static_cast<int>(frame.data.size()), w, h);
-            if (rgb.empty()) return;
+                rgbBuf_ = jpeg::Decode(frame.data.data(), static_cast<int>(frame.data.size()), w, h);
+            if (rgbBuf_.empty()) return;
         }
-
         if (!textureId_)
         {
             GLuint tex;
@@ -360,13 +402,13 @@ namespace eighty
 
         if (w != texWidth_ || h != texHeight_)
         {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, rgbBuf_.data());
             texWidth_ = w;
             texHeight_ = h;
         }
         else
         {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, rgbBuf_.data());
         }
 
         lastFrameSeq_ = currentSeq;
@@ -603,49 +645,7 @@ namespace eighty
 
     void ScreenViewerPanel::DrawAudioControls()
     {
-        if (!playback_ || !receiving_) return;
-
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 2));
-
-        auto info = playback_->GetInfo();
-        bool isPlaying = (info.state == AudioPlaybackState::Playing);
-
-        // Mute toggle
-        if (ImGui::SmallButton(playbackMuted_ ? "Unmute" : "Mute"))
-        {
-            playbackMuted_ = !playbackMuted_;
-            playback_->SetVolume(playbackMuted_ ? 0.f : playbackVolume_);
-        }
-
-        ImGui::SameLine();
-
-        // Volume slider
-        ImGui::SetNextItemWidth(120);
-        if (ImGui::SliderFloat("##PlaybackVol", &playbackVolume_, 0.f, 1.f, "Vol %.0f%%",
-                               ImGuiSliderFlags_AlwaysClamp))
-        {
-            if (!playbackMuted_)
-                playback_->SetVolume(playbackVolume_);
-        }
-
-        // Level meter
-        if (isPlaying)
-        {
-            ImGui::SameLine();
-            float normalizedLevel = (info.levelDb + 60.f) / 60.f;
-            normalizedLevel = std::clamp(normalizedLevel, 0.f, 1.f);
-            ImGui::ProgressBar(normalizedLevel, ImVec2(60, 14), "");
-            ImGui::SameLine(0, 4);
-            ImGui::TextDisabled("%.0f dB", info.levelDb);
-        }
-
-        ImGui::SameLine(0, 12);
-        if (isPlaying)
-            ImGui::TextColored(ImVec4(0.3f, 0.8f, 0.3f, 1.f), "Audio: %s", info.deviceName.c_str());
-        else
-            ImGui::TextDisabled("Audio: idle");
-
-        ImGui::PopStyleVar();
+        // Audio controls are now inline in DrawToolbar()
     }
 
     // ------------------------------------------------------------------

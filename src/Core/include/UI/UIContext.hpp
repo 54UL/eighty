@@ -66,6 +66,7 @@ namespace eighty
         RemoteAppService*     remoteService  = nullptr;   // non-null when connected to remote
 
         std::function<void(const std::string& serverUrl)> connectToServer;
+        std::function<void()> launchServer;   // launches embedded server process
         std::function<void()> saveEnv;
 
         void PushToast(const std::string& msg, const ImVec4& color, float duration = 5.f)

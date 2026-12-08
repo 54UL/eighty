@@ -33,6 +33,10 @@ namespace eighty
         // Remote connection UI state
         char remoteAddress_[128] = "localhost:8099";
         bool showConnectPanel_   = false;
+
+        // --- Testing: Launch Server & Connect (comment out to disable) ---
+        float launchConnectTimer_ = 0.f;
+        void DrawLaunchAndConnect();
     };
 
 } // namespace eighty

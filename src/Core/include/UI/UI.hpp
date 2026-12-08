@@ -118,6 +118,7 @@ namespace eighty
         // Audio device selection (moved from static local)
         int selectedAudioDevice_    = -1;
         int selectedPlaybackDevice_ = -1;
+        float smoothedPlaybackLevel_ = 0.f;
 
     };
 

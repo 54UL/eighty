@@ -57,6 +57,7 @@ namespace eighty
         virtual void SetResolution(int w, int h) { (void)w; (void)h; }
         virtual void SetFPSTarget(int fps) { (void)fps; }
         virtual int  GetFPSTarget() const { return 0; }
+        virtual float GetWallFrameMs() const { return 0.f; }
         virtual void  SetOpacity(float opacity) { (void)opacity; }
         virtual float GetOpacity() const { return 1.0f; }
         virtual void SetExcludeFromCapture(bool enabled) { (void)enabled; }

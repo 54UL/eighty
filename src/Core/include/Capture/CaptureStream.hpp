@@ -73,9 +73,11 @@ namespace eighty
         // --- Access latest frame ---
         CompressedFrame GetLatestFrame() const;
         std::vector<uint8_t> GetLatestRawRGB(int& w, int& h);
-        // Zero-copy access: copies into caller-provided buffer, returns data size (0 if no frame)
+        // Zero-copy access: swaps caller's buffer with decoded data, returns data size (0 if no frame)
         size_t GetLatestRawRGBInto(std::vector<uint8_t>& buf, int& w, int& h);
         uint32_t GetFrameSeq() const { return frameSeq_.load(); }
+        // Seq updated only after decode completes (use this for display, not GetFrameSeq)
+        uint32_t GetDecodedSeq() const { return decodedSeq_.load(); }
         float GetCaptureFps() const { return captureFps_.load(); }
 
         // --- Audio playback (receiver side) ---
@@ -160,6 +162,7 @@ namespace eighty
         int                  rawHeight_ = 0;
         bool                 needsDecode_ = false;
         std::atomic<uint32_t> frameSeq_{0};
+        std::atomic<uint32_t> decodedSeq_{0};  // bumped after decode, not on compressed arrival
 
         // Async decode state
         std::mutex           decodeMutex_;
@@ -177,10 +180,12 @@ namespace eighty
         std::unique_ptr<IScreenCapture> capture_;
         mutable std::mutex captureMutex_;
 
-        // Codec instances (lazy-initialized)
+        // Codec instances (lazy-initialized) — reset when dimensions change
         std::unique_ptr<H264Encoder>      h264Encoder_;
         std::unique_ptr<OpenH264Encoder>  oh264Encoder_;
         std::unique_ptr<H264Decoder>      h264Decoder_;
+        int encoderInitW_ = 0, encoderInitH_ = 0;  // last dimensions encoder was Init'd with
+        int decoderInitW_ = 0, decoderInitH_ = 0;  // last dimensions decoder was Init'd with
         std::unique_ptr<OpusAudioEncoder> opusEncoder_;
         std::unique_ptr<OpusAudioDecoder> opusDecoder_;
 

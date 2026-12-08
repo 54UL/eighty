@@ -57,7 +57,10 @@ namespace eighty
 
             if (msg.role == "user")
             {
-                ImGui::TextColored(ui::kColorAccent, "You:");
+                if (msg.remote)
+                    ImGui::TextColored(ui::kColorNeutral, "Remote:");
+                else
+                    ImGui::TextColored(ui::kColorAccent, "You:");
 
                 // Selectable read-only text for user messages
                 ImGui::PushID(idx + 10000);
@@ -71,7 +74,7 @@ namespace eighty
             }
             else if (msg.role == "assistant")
             {
-                ImGui::TextColored(ui::kColorHighlight, "Claude:");
+                ImGui::TextColored(ui::kColorHighlight, msg.remote ? "Claude (remote):" : "Claude:");
                 if (msg.latencyMs > 0.0)
                 {
                     ImGui::SameLine();
@@ -106,7 +109,8 @@ namespace eighty
 
         ImGui::EndChild();
 
-        // ---- Input bar: [input field fills width] [New] [Clear] ----
+        // ---- Input bar: [input field fills width] [AI] [New] [Clear] ----
+        float aiBtnWidth    = ImGui::CalcTextSize("AI").x + ImGui::GetStyle().FramePadding.x * 2.f;
         float newBtnWidth   = ImGui::CalcTextSize("New").x + ImGui::GetStyle().FramePadding.x * 2.f;
         float clearBtnWidth = ImGui::CalcTextSize("Clear").x + ImGui::GetStyle().FramePadding.x * 2.f;
         float spacing = ImGui::GetStyle().ItemSpacing.x;
@@ -119,7 +123,7 @@ namespace eighty
 
         // Input field: fill remaining width after buttons (and optional warning)
         float inputWidth = ImGui::GetContentRegionAvail().x
-            - newBtnWidth - clearBtnWidth - spacing * 2.f - warnWidth;
+            - aiBtnWidth - newBtnWidth - clearBtnWidth - spacing * 3.f - warnWidth;
         if (inputWidth < 100.f) inputWidth = 100.f;
 
         if (keyboardFocus)
@@ -138,6 +142,18 @@ namespace eighty
             // Re-focus the input after sending so you can keep typing
             ImGui::SetKeyboardFocusHere(-1);
         }
+
+        // AI toggle button
+        ImGui::SameLine();
+        bool aiWasOff = !aiEnabled_;
+        if (aiWasOff)
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+        if (ImGui::Button("AI"))
+            aiEnabled_ = !aiEnabled_;
+        if (aiWasOff)
+            ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("AI processing: %s", aiEnabled_ ? "ON" : "OFF");
 
         // New Chat button
         ImGui::SameLine();
@@ -176,25 +192,38 @@ namespace eighty
 
         if (useRemote)
         {
-            // Remote mode: send via server. Don't add messages locally —
-            // the server will broadcast them back via ChatSync to all clients.
-            std::string message = std::move(inputBuf_);
-            inputBuf_.clear();
-            scrollToBottom_ = true;
-            waiting_ = true;
-            waitStartTime_ = ImGui::GetTime();
+            if (!aiEnabled_)
+            {
+                // Remote mode, AI off: send as plain chat via sync, no AI processing
+                ChatMessage userMsg;
+                userMsg.role      = "user";
+                userMsg.content   = inputBuf_;
+                userMsg.timestamp = std::time(nullptr);
+                history_.AddMessage(userMsg);
 
-            // Fire async so we don't block the UI thread
-            threads_.Submit([this, message]() {
-                std::string response = ctx_.remoteService->SendChat(message);
-                // Response arrives via ChatSync broadcast — nothing to do here.
-                // But if SendChat fails (empty response), we should stop waiting.
-                if (response.empty())
-                {
-                    // The sync broadcast may still arrive; just clear waiting flag
-                    waiting_ = false;
-                }
-            });
+                ctx_.remoteService->GetFeedClient().SendChatSync(
+                    userMsg.role, userMsg.content, userMsg.timestamp);
+
+                inputBuf_.clear();
+                scrollToBottom_ = true;
+            }
+            else
+            {
+                // Remote mode, AI on: send via server for AI processing.
+                // Don't add messages locally — the server will broadcast
+                // them back via ChatSync to all clients.
+                std::string message = std::move(inputBuf_);
+                inputBuf_.clear();
+                scrollToBottom_ = true;
+                waiting_ = true;
+                waitStartTime_ = ImGui::GetTime();
+
+                threads_.Submit([this, message]() {
+                    std::string response = ctx_.remoteService->SendChat(message);
+                    if (response.empty())
+                        waiting_ = false;
+                });
+            }
 
             if (ctx_.telemetry)
                 ctx_.telemetry->chatMessages++;
@@ -217,7 +246,7 @@ namespace eighty
             inputBuf_.clear();
             scrollToBottom_ = true;
 
-            if (ctx_.chat && ctx_.chat->IsAvailable())
+            if (aiEnabled_ && ctx_.chat && ctx_.chat->IsAvailable())
             {
                 waiting_ = true;
                 waitStartTime_ = ImGui::GetTime();
@@ -226,7 +255,7 @@ namespace eighty
                 if (ctx_.telemetry)
                     ctx_.telemetry->chatMessages++;
             }
-            else
+            else if (aiEnabled_)
             {
                 ChatMessage errMsg;
                 errMsg.role      = "assistant";
@@ -257,10 +286,33 @@ namespace eighty
         // Drain synced messages from remote server (broadcast via ENet)
         if (ctx_.remoteService)
         {
+            bool isHost = ctx_.processingMode
+                       && *ctx_.processingMode == ProcessingMode::Local;
+
             auto synced = ctx_.remoteService->DrainSyncedMessages();
             for (auto& msg : synced)
             {
                 bool isAssistant = (msg.role == "assistant");
+
+                // Host already adds its own messages locally before broadcasting.
+                // Skip echoed messages to avoid duplicates.
+                if (isHost)
+                {
+                    auto& msgs = history_.ActiveMessages();
+                    bool dup = false;
+                    // Check recent messages (last 5) for a match
+                    for (int i = (int)msgs.size() - 1; i >= 0 && i >= (int)msgs.size() - 5; --i)
+                    {
+                        if (msgs[i].role == msg.role && msgs[i].content == msg.content)
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                }
+
+                msg.remote = true;
                 history_.AddMessage(std::move(msg));
                 scrollToBottom_ = true;
                 if (isAssistant)

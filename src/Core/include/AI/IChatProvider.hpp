@@ -12,6 +12,7 @@ namespace eighty
         std::string content;
         int64_t     timestamp = 0;
         double      latencyMs = 0.0;   // how long this response took (assistant only)
+        bool        remote    = false;  // true if received from remote peer via sync
     };
 
     struct ChatResponse

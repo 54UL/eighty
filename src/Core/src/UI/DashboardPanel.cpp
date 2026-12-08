@@ -25,6 +25,7 @@ namespace eighty
 
         DrawConnectionStatus();
         DrawRemoteConnect();
+        DrawLaunchAndConnect();  // Testing — comment this line to disable
 
         ImGui::Separator();
         DrawSystems();
@@ -175,6 +176,44 @@ namespace eighty
         }
 
         ImGui::Spacing();
+    }
+
+    // --- Testing: Launch server process and auto-connect after delay ---
+    void DashboardPanel::DrawLaunchAndConnect()
+    {
+        // Timer tick: auto-connect when server has had time to start
+        if (launchConnectTimer_ > 0.f)
+        {
+            launchConnectTimer_ -= ImGui::GetIO().DeltaTime;
+            if (launchConnectTimer_ <= 0.f)
+            {
+                launchConnectTimer_ = 0.f;
+                if (ctx_.connectToServer)
+                {
+                    std::string addr = std::string(remoteAddress_);
+                    if (addr.empty()) addr = "localhost:8099";
+                    ctx_.connectToServer(addr);
+                }
+            }
+            else
+            {
+                ImGui::TextColored(ui::kColorWarning, "Connecting in %.0fs...", launchConnectTimer_);
+            }
+            return;
+        }
+
+        if (!ctx_.showServerLauncher) return;
+
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Launch & Connect"))
+        {
+            // Launch server process and auto-connect after delay
+            if (ctx_.launchServer)
+                ctx_.launchServer();
+            launchConnectTimer_ = 2.0f;  // give server 2s to start
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Launch local server and auto-connect after 2 seconds");
     }
 
     void DashboardPanel::DrawSystems()
@@ -450,25 +489,32 @@ namespace eighty
     {
         if (!ctx_.engine) return;
 
-        auto status = ctx_.engine->threadRegistry_.GetStatus();
+        auto& reg = ctx_.engine->threadRegistry_;
+        auto status = reg.GetStatus();
+
+        // Pool info (always present — handles async decode, encode, AI, HTTP)
+        ImGui::Text("Thread pool: %zu threads, %zu pending",
+                     reg.GetPoolSize(), reg.GetPoolPendingCount());
+
         if (status.empty())
         {
-            ImGui::TextDisabled("No active threads");
-            return;
+            ImGui::TextDisabled("No named worker threads");
         }
-
-        ImGui::Text("%zu worker thread(s)", status.size());
-        for (auto& info : status)
+        else
         {
-            const char* stateStr = "?";
-            switch (info.state)
+            ImGui::Text("%zu worker thread(s)", status.size());
+            for (auto& info : status)
             {
-                case WorkerThread::State::Idle:     stateStr = "Idle"; break;
-                case WorkerThread::State::Running:  stateStr = "Running"; break;
-                case WorkerThread::State::Stopping: stateStr = "Stopping"; break;
-                case WorkerThread::State::Stopped:  stateStr = "Stopped"; break;
+                const char* stateStr = "?";
+                switch (info.state)
+                {
+                    case WorkerThread::State::Idle:     stateStr = "Idle"; break;
+                    case WorkerThread::State::Running:  stateStr = "Running"; break;
+                    case WorkerThread::State::Stopping: stateStr = "Stopping"; break;
+                    case WorkerThread::State::Stopped:  stateStr = "Stopped"; break;
+                }
+                ImGui::BulletText("%s [%s] %.2fms", info.name.c_str(), stateStr, info.lastDurationMs);
             }
-            ImGui::BulletText("%s [%s] %.2fms", info.name.c_str(), stateStr, info.lastDurationMs);
         }
         ImGui::TextDisabled("(detailed table in Stats panel)");
     }

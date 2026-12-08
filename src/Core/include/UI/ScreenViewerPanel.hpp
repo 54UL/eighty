@@ -78,9 +78,13 @@ namespace eighty
         // Panel-local config
         bool  cfgTwoWay_         = false;  // 2-way screen sharing
 
+        // Reusable RGB buffer for texture upload (avoids ~6MB alloc per frame)
+        std::vector<uint8_t> rgbBuf_;
+
         // Audio playback state
         float playbackVolume_    = 1.0f;
         bool  playbackMuted_     = false;
+        float smoothedLevel_     = 0.f;
 
         void UpdateViewportRegion(ImVec2 avail);
     };

@@ -22,6 +22,7 @@ namespace eighty
 
         bool IsRunning() const { return running_.load(); }
         void StopServer();
+        void Launch();  // programmatic launch (same as clicking Launch button)
 
     private:
         UIContext& ctx_;

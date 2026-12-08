@@ -318,6 +318,7 @@ namespace eighty
             rawHeight_ = encodeH;
         }
         frameSeq_ = captureSeq_;
+        decodedSeq_ = captureSeq_;  // host has raw RGB immediately
 
         // 5. Submit encode+send to thread pool (don't block capture thread)
         if (needsNetwork && threadRegistry_ && !encodePending_.exchange(true))
@@ -359,13 +360,14 @@ namespace eighty
         if (needsNetwork && cfg.videoCodec == VideoCodec::H264)
             AdaptBitrate();
 
-        // 7. Sleep to target FPS
-        int targetMs = cfg.targetFps > 0 ? (1000 / cfg.targetFps) : 100;
-        auto frameEnd = std::chrono::steady_clock::now();
-        auto frameMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameEnd - frameStart).count();
-        int sleepMs = targetMs - static_cast<int>(frameMs);
-        if (sleepMs > 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+        // 7. Yield-based FPS pacing (avoids sleep-granularity issues on Windows)
+        if (cfg.targetFps > 0)
+        {
+            auto targetDur = std::chrono::microseconds(1'000'000 / cfg.targetFps);
+            auto deadline = frameStart + targetDur;
+            while (std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -386,6 +388,14 @@ namespace eighty
 
         if (cfg.videoCodec == VideoCodec::H264 && !h264Failed_)
         {
+            // Reinit encoders when dimensions change (e.g., scale slider)
+            if (w != encoderInitW_ || h != encoderInitH_)
+            {
+                if (h264Encoder_)  { h264Encoder_.reset();  spdlog::info("[CaptureStream] MF encoder reset ({}x{} -> {}x{})", encoderInitW_, encoderInitH_, w, h); }
+                if (oh264Encoder_) { oh264Encoder_.reset(); spdlog::info("[CaptureStream] OpenH264 encoder reset ({}x{} -> {}x{})", encoderInitW_, encoderInitH_, w, h); }
+                h264Failed_ = false;  // allow retry with new dimensions
+            }
+
             bool isKey = false;
             std::vector<uint8_t> h264Data;
             int br = adaptiveBitrate_.load();
@@ -400,6 +410,8 @@ namespace eighty
                         spdlog::warn("[CaptureStream] OpenH264 init failed");
                         oh264Encoder_.reset();
                     }
+                    else
+                        encoderInitW_ = w, encoderInitH_ = h;
                 }
                 if (oh264Encoder_ && oh264Encoder_->Encode(encodePixels, w, h, h264Data, isKey))
                     encoded = true;
@@ -415,6 +427,8 @@ namespace eighty
                         spdlog::warn("[CaptureStream] MF H264 init failed");
                         h264Encoder_.reset();
                     }
+                    else
+                        encoderInitW_ = w, encoderInitH_ = h;
                 }
                 if (h264Encoder_ && h264Encoder_->Encode(encodePixels, w, h, h264Data, isKey))
                     encoded = true;
@@ -640,9 +654,11 @@ namespace eighty
             needsDecode_ = false;
         }
         frameSeq_ = 0;
+        decodedSeq_ = 0;
         droppedFrames_ = 0;
         decoding_ = false;
         h264Decoder_.reset();
+        decoderInitW_ = decoderInitH_ = 0;
 
         client_ = client;
         if (client_)
@@ -683,12 +699,17 @@ namespace eighty
             int fw = latestFrame_.width, fh = latestFrame_.height;
             std::vector<uint8_t> rgb;
 
+            if (h264Decoder_ && (fw != decoderInitW_ || fh != decoderInitH_))
+                h264Decoder_.reset();
+
             if (latestFrame_.codec == VideoCodec::H264)
             {
                 if (!h264Decoder_)
                 {
                     h264Decoder_ = std::make_unique<H264Decoder>();
                     h264Decoder_->Init(fw, fh);
+                    decoderInitW_ = fw;
+                    decoderInitH_ = fh;
                 }
                 h264Decoder_->Decode(latestFrame_.data.data(), latestFrame_.data.size(), fw, fh, rgb);
             }
@@ -703,6 +724,7 @@ namespace eighty
                 latestRawRGB_ = std::move(rgb);
                 rawWidth_  = fw;
                 rawHeight_ = fh;
+                decodedSeq_ = latestFrame_.seq;
             }
             needsDecode_ = false;
         }
@@ -722,12 +744,17 @@ namespace eighty
             int fw = latestFrame_.width, fh = latestFrame_.height;
             std::vector<uint8_t> rgb;
 
+            if (h264Decoder_ && (fw != decoderInitW_ || fh != decoderInitH_))
+                h264Decoder_.reset();
+
             if (latestFrame_.codec == VideoCodec::H264)
             {
                 if (!h264Decoder_)
                 {
                     h264Decoder_ = std::make_unique<H264Decoder>();
                     h264Decoder_->Init(fw, fh);
+                    decoderInitW_ = fw;
+                    decoderInitH_ = fh;
                 }
                 h264Decoder_->Decode(latestFrame_.data.data(), latestFrame_.data.size(), fw, fh, rgb);
             }
@@ -742,6 +769,7 @@ namespace eighty
                 latestRawRGB_ = std::move(rgb);
                 rawWidth_  = fw;
                 rawHeight_ = fh;
+                decodedSeq_ = latestFrame_.seq;
             }
             needsDecode_ = false;
         }
@@ -749,8 +777,10 @@ namespace eighty
         w = rawWidth_;
         h = rawHeight_;
         if (latestRawRGB_.empty()) return 0;
-        buf.assign(latestRawRGB_.begin(), latestRawRGB_.end());
-        return latestRawRGB_.size();
+        size_t size = latestRawRGB_.size();
+        // Swap instead of copy: caller gets decoded data, we get caller's old buffer for reuse
+        buf.swap(latestRawRGB_);
+        return size;
     }
 
     AudioChunk CaptureStream::GetLatestAudioChunk() const
@@ -780,7 +810,7 @@ namespace eighty
                 decoding_ = false;
                 return;
             }
-            frameCopy = latestFrame_;
+            frameCopy = std::move(latestFrame_);
             needsDecode_ = false;
         }
 
@@ -790,12 +820,22 @@ namespace eighty
 
             {
                 std::lock_guard<std::mutex> lock(decodeMutex_);
+
+                // Reinit decoder when dimensions or codec change
+                if (h264Decoder_ && (fw != decoderInitW_ || fh != decoderInitH_))
+                {
+                    h264Decoder_.reset();
+                    spdlog::info("[CaptureStream] Decoder reset ({}x{} -> {}x{})", decoderInitW_, decoderInitH_, fw, fh);
+                }
+
                 if (frame.codec == VideoCodec::H264)
                 {
                     if (!h264Decoder_)
                     {
                         h264Decoder_ = std::make_unique<H264Decoder>();
                         h264Decoder_->Init(fw, fh);
+                        decoderInitW_ = fw;
+                        decoderInitH_ = fh;
                     }
                     h264Decoder_->Decode(frame.data.data(), frame.data.size(), fw, fh, rgb);
                 }
@@ -814,6 +854,7 @@ namespace eighty
                 rawHeight_ = fh;
             }
 
+            decodedSeq_ = frame.seq;  // signal UI that decoded data is ready
             decoding_ = false;
 
             // If a newer frame arrived while decoding, chain next decode

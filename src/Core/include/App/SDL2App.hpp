@@ -42,13 +42,14 @@ namespace eighty
         const char * windowTitle_;
         WindowMode windowMode_ = WindowMode::Windowed;
         bool       vsync_      = false;
-        int        fpsTarget_  = 60;
+        int        fpsTarget_  = 244;
         float      opacity_    = 0.8f;
         bool       excludeFromCapture_ = true;
         bool       alwaysOnTop_        = true;
         bool       ignoreFocus_        = false;
         bool       hasFocus_           = true;
         bool       keyboardCapture_    = false;
+        float      wallFrameMs_        = 0.f;   // smoothed wall-clock frame time
 
         // Platform-specific window features (tray, hooks, hotkeys, etc.)
         std::unique_ptr<PlatformWindow> platform_;
@@ -79,6 +80,7 @@ namespace eighty
         void SetResolution(int w, int h) override;
         void SetFPSTarget(int fps) override;
         int  GetFPSTarget() const override;
+        float GetWallFrameMs() const override { return wallFrameMs_; }
         void  SetOpacity(float opacity) override;
         float GetOpacity() const override;
         void SetExcludeFromCapture(bool enabled) override;

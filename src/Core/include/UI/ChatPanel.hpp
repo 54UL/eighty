@@ -40,6 +40,7 @@ namespace eighty
         double waitStartTime_ = 0.0;
         int   copiedIndex_   = -1;
         float copiedTimer_   = 0.f;
+        bool  aiEnabled_     = true;
     };
 
 } // namespace eighty
