@@ -1,5 +1,6 @@
 #include <Net/UdpFeed.hpp>
 #include <spdlog/spdlog.h>
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 
@@ -74,9 +75,14 @@ namespace eighty
     {
         if (!host_) return;
 
+        // First call: allow up to 1ms wait for incoming data (avoids busy-spin
+        // when idle, but wakes immediately when a packet arrives).
+        // Subsequent calls: drain all pending events without blocking (timeout=0).
         ENetEvent event;
-        while (enet_host_service(host_, &event, 0) > 0)
+        enet_uint32 timeout = 1;
+        while (enet_host_service(host_, &event, timeout) > 0)
         {
+            timeout = 0;  // drain remaining events without waiting
             switch (event.type)
             {
             case ENET_EVENT_TYPE_CONNECT:
@@ -225,6 +231,65 @@ namespace eighty
             chatResponseCallback_(requestId, content, ok);
     }
 
+    void FeedServer::HandleChatSyncRequest(ENetPeer* peer, ENetPacket* packet)
+    {
+        // Format: [msgType:1][lastSeq:4]
+        if (packet->dataLength < 5) return;
+
+        uint32_t lastSeq;
+        memcpy(&lastSeq, packet->data + 1, 4);
+
+        // Collect messages to replay under lock
+        std::vector<std::vector<uint8_t>> toReplay;
+        {
+            std::lock_guard<std::mutex> lock(chatLogMutex_);
+            if (chatLog_.empty() || lastSeq >= chatLogSeq_)
+                return;  // nothing to replay
+
+            // Find the oldest seq we still have
+            uint32_t oldestSeq = chatLog_.front().seq;
+            // If the ring buffer has wrapped, the front may not be the oldest
+            if (chatLog_.size() == kChatLogCapacity)
+            {
+                // Ring buffer: oldest is at (chatLogSeq_ % capacity)
+                size_t oldestIdx = chatLogSeq_ % kChatLogCapacity;
+                oldestSeq = chatLog_[oldestIdx].seq;
+            }
+
+            uint32_t startSeq = std::max(lastSeq + 1, oldestSeq);
+
+            for (auto& entry : chatLog_)
+            {
+                if (entry.seq >= startSeq && entry.seq <= chatLogSeq_)
+                    toReplay.push_back(entry.packet);
+            }
+        }
+
+        // Sort by seq to ensure correct order
+        std::sort(toReplay.begin(), toReplay.end(),
+            [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
+            {
+                uint32_t seqA = 0, seqB = 0;
+                if (a.size() >= 5) memcpy(&seqA, a.data() + 1, 4);
+                if (b.size() >= 5) memcpy(&seqB, b.data() + 1, 4);
+                return seqA < seqB;
+            });
+
+        // Send each message to the requesting peer
+        for (auto& pktData : toReplay)
+        {
+            ENetPacket* pkt = enet_packet_create(
+                pktData.data(), pktData.size(), ENET_PACKET_FLAG_RELIABLE);
+            enet_peer_send(peer, CHAN_RELIABLE, pkt);
+        }
+
+        if (!toReplay.empty())
+        {
+            spdlog::info("[FeedServer] Replayed {} chat messages (seq {} -> {}) to peer",
+                         toReplay.size(), lastSeq + 1, chatLogSeq_);
+        }
+    }
+
     void FeedServer::HandlePacket(ENetPeer* peer, ENetPacket* packet)
     {
         if (packet->dataLength < 1) return;
@@ -257,31 +322,70 @@ namespace eighty
             break;
         case NetMsgType::ChatSync:
         {
-            // Relay: any client sends a chat sync, server rebroadcasts to all others
-            std::lock_guard<std::mutex> lock(peersMutex_);
-            for (auto& [p, info] : peers_)
+            // Relay: any client sends a chat sync, server assigns a seq number,
+            // stores in replay log, and rebroadcasts to all other peers.
+            if (packet->dataLength < 5) break;  // need at least msgType + seq
+
+            // Build a copy with server-assigned sequence number
+            std::vector<uint8_t> pktCopy(packet->data, packet->data + packet->dataLength);
+
+            // If incoming packet uses old format (no seq field), inject one.
+            // New format: [msgType:1][seq:4][timestamp:8][...]
+            // Old format: [msgType:1][timestamp:8][...]
+            // We detect old format by checking if the packet is 4 bytes shorter than expected.
+            // For simplicity, we always assign the seq in the copy.
+            uint32_t seq = LogChatMessage(pktCopy.data(), pktCopy.size());
+            memcpy(pktCopy.data() + 1, &seq, 4);
+
+            // Snapshot peer list under lock, send outside lock.
+            std::vector<ENetPeer*> targets;
             {
-                if (p == peer) continue;
-                ENetPacket* fwd = enet_packet_create(
-                    packet->data, packet->dataLength, ENET_PACKET_FLAG_RELIABLE);
-                enet_peer_send(p, CHAN_RELIABLE, fwd);
+                std::lock_guard<std::mutex> lock(peersMutex_);
+                targets.reserve(peers_.size());
+                for (auto& [p, info] : peers_)
+                {
+                    if (p != peer)
+                        targets.push_back(p);
+                }
             }
+            for (auto* t : targets)
+            {
+                ENetPacket* fwd = enet_packet_create(
+                    pktCopy.data(), pktCopy.size(), ENET_PACKET_FLAG_RELIABLE);
+                enet_peer_send(t, CHAN_RELIABLE, fwd);
+            }
+            break;
+        }
+        case NetMsgType::ChatSyncRequest:
+        {
+            HandleChatSyncRequest(peer, packet);
             break;
         }
         case NetMsgType::ScreenFrame:
         case NetMsgType::AudioChunk:
         {
-            // Relay: host client sends stream data, server rebroadcasts to all UI clients
-            std::lock_guard<std::mutex> lock(peersMutex_);
-            if (peer == hostClient_)
+            // Relay: host client sends stream data, server rebroadcasts to all UI clients.
+            // Snapshot peer list under lock, then send outside lock to minimize contention.
+            ENetPeer* hostPeer = nullptr;
+            std::vector<ENetPeer*> targets;
             {
-                for (auto& [p, info] : peers_)
+                std::lock_guard<std::mutex> lock(peersMutex_);
+                hostPeer = hostClient_;
+                if (peer == hostPeer)
                 {
-                    if (p == peer) continue;
-                    ENetPacket* fwd = enet_packet_create(
-                        packet->data, packet->dataLength, ENET_PACKET_FLAG_UNSEQUENCED);
-                    enet_peer_send(p, CHAN_STREAM, fwd);
+                    targets.reserve(peers_.size());
+                    for (auto& [p, info] : peers_)
+                    {
+                        if (p != peer)
+                            targets.push_back(p);
+                    }
                 }
+            }
+            for (auto* t : targets)
+            {
+                ENetPacket* fwd = enet_packet_create(
+                    packet->data, packet->dataLength, ENET_PACKET_FLAG_UNSEQUENCED);
+                enet_peer_send(t, CHAN_STREAM, fwd);
             }
             break;
         }
@@ -347,23 +451,53 @@ namespace eighty
         chatResponseCallback_ = std::move(cb);
     }
 
+    uint32_t FeedServer::LogChatMessage(const uint8_t* data, size_t len)
+    {
+        std::lock_guard<std::mutex> lock(chatLogMutex_);
+        uint32_t seq = ++chatLogSeq_;
+
+        ChatLogEntry entry;
+        entry.seq = seq;
+        entry.packet.assign(data, data + len);
+
+        // Overwrite the seq field inside the stored packet (offset 1)
+        if (entry.packet.size() >= 5)
+            memcpy(entry.packet.data() + 1, &seq, 4);
+
+        if (chatLog_.size() < kChatLogCapacity)
+            chatLog_.push_back(std::move(entry));
+        else
+        {
+            // Ring buffer: overwrite oldest
+            size_t idx = (seq - 1) % kChatLogCapacity;
+            chatLog_[idx] = std::move(entry);
+        }
+        return seq;
+    }
+
     void FeedServer::BroadcastChat(const std::string& role, const std::string& content, int64_t timestamp)
     {
         if (!host_ || GetClientCount() == 0) return;
 
-        // Format: [msgType:1][timestamp:8][roleLen:1][role:N][contentLen:4][content:N]
+        // Format: [msgType:1][seq:4][timestamp:8][roleLen:1][role:N][contentLen:4][content:N]
         uint8_t roleLen = static_cast<uint8_t>(std::min(role.size(), size_t(255)));
         uint32_t contentLen = static_cast<uint32_t>(content.size());
-        size_t totalSize = 1 + 8 + 1 + roleLen + 4 + contentLen;
+        size_t totalSize = 1 + 4 + 8 + 1 + roleLen + 4 + contentLen;
 
         std::vector<uint8_t> buf(totalSize);
         uint8_t* ptr = buf.data();
         *ptr++ = static_cast<uint8_t>(NetMsgType::ChatSync);
+        uint32_t seqPlaceholder = 0;
+        memcpy(ptr, &seqPlaceholder, 4); ptr += 4;  // will be overwritten by LogChatMessage
         memcpy(ptr, &timestamp, 8); ptr += 8;
         *ptr++ = roleLen;
         memcpy(ptr, role.data(), roleLen); ptr += roleLen;
         memcpy(ptr, &contentLen, 4); ptr += 4;
         memcpy(ptr, content.data(), contentLen);
+
+        // Assign sequence number and store in replay log
+        uint32_t seq = LogChatMessage(buf.data(), buf.size());
+        memcpy(buf.data() + 1, &seq, 4);
 
         // Queue for delivery on Poll() thread (thread-safe — may be called from HTTP handler)
         {
@@ -537,19 +671,33 @@ namespace eighty
     void FeedClient::SendChatSync(const std::string& role, const std::string& content, int64_t timestamp)
     {
         // Thread-safe: queue the packet; it will be sent on the network thread.
-        // Previously called enet_peer_send directly — ENet is NOT thread-safe.
+        // Format: [msgType:1][seq:4][timestamp:8][roleLen:1][role:N][contentLen:4][content:N]
+        // Client sends seq=0; server assigns the real sequence number before relay.
         uint8_t roleLen = static_cast<uint8_t>(std::min(role.size(), size_t(255)));
         uint32_t contentLen = static_cast<uint32_t>(content.size());
-        size_t totalSize = 1 + 8 + 1 + roleLen + 4 + contentLen;
+        size_t totalSize = 1 + 4 + 8 + 1 + roleLen + 4 + contentLen;
 
         std::vector<uint8_t> buf(totalSize);
         uint8_t* ptr = buf.data();
         *ptr++ = static_cast<uint8_t>(NetMsgType::ChatSync);
+        uint32_t seqZero = 0;
+        memcpy(ptr, &seqZero, 4); ptr += 4;
         memcpy(ptr, &timestamp, 8); ptr += 8;
         *ptr++ = roleLen;
         memcpy(ptr, role.data(), roleLen); ptr += roleLen;
         memcpy(ptr, &contentLen, 4); ptr += 4;
         memcpy(ptr, content.data(), contentLen);
+
+        std::lock_guard<std::mutex> lock(sendQueueMutex_);
+        sendQueue_.push_back({std::move(buf), CHAN_RELIABLE, ENET_PACKET_FLAG_RELIABLE});
+    }
+
+    void FeedClient::RequestChatSync(uint32_t lastSeq)
+    {
+        // Format: [msgType:1][lastSeq:4]
+        std::vector<uint8_t> buf(5);
+        buf[0] = static_cast<uint8_t>(NetMsgType::ChatSyncRequest);
+        memcpy(buf.data() + 1, &lastSeq, 4);
 
         std::lock_guard<std::mutex> lock(sendQueueMutex_);
         sendQueue_.push_back({std::move(buf), CHAN_RELIABLE, ENET_PACKET_FLAG_RELIABLE});
@@ -705,19 +853,43 @@ namespace eighty
                     // Drain queued stream packets (sent from other threads)
                     FlushSendQueue();
                 }
-
-                ENetEvent event;
-                while (enet_host_service(host_, &event, 1) > 0)
+                else
                 {
+                    // Also flush during Connecting — identity packets may be queued
+                    FlushSendQueue();
+                }
+
+                // Service ENet with timeout=0 (non-blocking) so we can flush
+                // queued outbound packets with minimal latency.
+                ENetEvent event;
+                bool hadActivity = false;
+                while (enet_host_service(host_, &event, 0) > 0)
+                {
+                    hadActivity = true;
                     switch (event.type)
                     {
                     case ENET_EVENT_TYPE_CONNECT:
                         state_ = NetState::Connected;
                         lastHeartbeatMs_ = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
                         reconnectAttempts_ = 0;
                         identitySent_ = false;
                         SendIdentity();
+                        // Request missed chat messages if we had any before disconnect
+                        {
+                            uint32_t lastSeq = lastSyncSeq_.load();
+                            if (lastSeq > 0)
+                            {
+                                spdlog::info("[FeedClient] Requesting chat recovery from seq {}", lastSeq);
+                                // Build request packet directly (we're on the net thread)
+                                std::vector<uint8_t> reqBuf(5);
+                                reqBuf[0] = static_cast<uint8_t>(NetMsgType::ChatSyncRequest);
+                                memcpy(reqBuf.data() + 1, &lastSeq, 4);
+                                ENetPacket* pkt = enet_packet_create(
+                                    reqBuf.data(), reqBuf.size(), ENET_PACKET_FLAG_RELIABLE);
+                                enet_peer_send(server_, CHAN_RELIABLE, pkt);
+                            }
+                        }
                         spdlog::info("[FeedClient] Connected to server");
                         break;
 
@@ -725,7 +897,7 @@ namespace eighty
                         state_ = NetState::Disconnected;
                         server_ = nullptr;
                         latencyMs_ = -1.f;
-        packetLoss_ = 0.f;
+                        packetLoss_ = 0.f;
                         spdlog::warn("[FeedClient] Disconnected from server");
                         shouldReconnect = true;
                         break;
@@ -741,6 +913,25 @@ namespace eighty
                 }
 
                 if (shouldReconnect) break;
+
+                // Flush any packets that were queued during HandlePacket callbacks
+                // (e.g., stream packets generated in response to received data).
+                if (hadActivity && state_.load() == NetState::Connected)
+                    FlushSendQueue();
+
+                // If no network activity and no queued sends, yield briefly
+                // to avoid busy-spinning.  When streaming, the send queue or
+                // incoming packets keep us busy — sleep is only hit during idle.
+                if (!hadActivity)
+                {
+                    bool hasQueued;
+                    {
+                        std::lock_guard<std::mutex> lock(sendQueueMutex_);
+                        hasQueued = !sendQueue_.empty();
+                    }
+                    if (!hasQueued)
+                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                }
             }
 
             if (!running_.load()) break;
@@ -846,26 +1037,32 @@ namespace eighty
         }
         case NetMsgType::ChatSync:
         {
-            // Format: [msgType:1][timestamp:8][roleLen:1][role:N][contentLen:4][content:N]
-            if (packet->dataLength < 14) break;
+            // Format: [msgType:1][seq:4][timestamp:8][roleLen:1][role:N][contentLen:4][content:N]
+            if (packet->dataLength < 18) break;
+
+            uint32_t seq;
+            memcpy(&seq, packet->data + 1, 4);
 
             int64_t timestamp;
-            memcpy(&timestamp, packet->data + 1, 8);
-            uint8_t roleLen = packet->data[9];
-            if (packet->dataLength < 14u + roleLen) break;
+            memcpy(&timestamp, packet->data + 5, 8);
+            uint8_t roleLen = packet->data[13];
+            if (packet->dataLength < 18u + roleLen) break;
 
-            std::string role(reinterpret_cast<const char*>(packet->data + 10), roleLen);
+            std::string role(reinterpret_cast<const char*>(packet->data + 14), roleLen);
 
             uint32_t contentLen;
-            memcpy(&contentLen, packet->data + 10 + roleLen, 4);
+            memcpy(&contentLen, packet->data + 14 + roleLen, 4);
             std::string content;
-            if (packet->dataLength >= 14u + roleLen + contentLen)
-                content.assign(reinterpret_cast<const char*>(packet->data + 14 + roleLen), contentLen);
+            if (packet->dataLength >= 18u + roleLen + contentLen)
+                content.assign(reinterpret_cast<const char*>(packet->data + 18 + roleLen), contentLen);
+
+            // Track last received sequence for gap detection
+            lastSyncSeq_ = seq;
 
             {
                 std::lock_guard<std::mutex> lock(callbackMutex_);
                 if (chatSyncCallback_)
-                    chatSyncCallback_(role, content, timestamp);
+                    chatSyncCallback_(seq, role, content, timestamp);
             }
             break;
         }

@@ -89,6 +89,11 @@ namespace eighty
         config_ = cfg;
     }
 
+    void CaptureStream::SetPlaybackService(AudioPlaybackService* svc)
+    {
+        playbackService_ = svc;
+    }
+
     CaptureStreamConfig CaptureStream::GetConfig() const
     {
         std::lock_guard<std::mutex> lock(configMutex_);
@@ -990,6 +995,15 @@ namespace eighty
             chunk.samples.resize(sampleCount);
             if (sampleCount > 0)
                 memcpy(chunk.samples.data(), ptr, sampleCount * 2);
+        }
+
+        // Feed decoded audio to playback service (receiver side)
+        if (playbackService_ && !chunk.samples.empty())
+        {
+            if (!playbackService_->IsPlaying())
+                playbackService_->StartPlayback(-1, chunk.sampleRate, chunk.channels);
+
+            playbackService_->WriteSamples(chunk.samples.data(), chunk.samples.size());
         }
 
         uint32_t seq = chunk.seq;

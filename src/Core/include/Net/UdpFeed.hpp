@@ -35,6 +35,7 @@ namespace eighty
         ChatRequest  = 6,   // Chat message relay (server <-> host client)
         ChatResponse = 7,   // Chat response relay (host client -> server)
         ChatSync     = 8,   // Broadcast: a chat message for all clients to display
+        ChatSyncRequest = 9, // Client requests missed chat messages (recovery)
         ScreenFrame  = 10,  // Compressed screen capture frame (JPEG)
         AudioChunk   = 11,  // Audio PCM data chunk
     };
@@ -122,6 +123,13 @@ namespace eighty
     }
 
 
+    // A single chat message stored in the server's replay log
+    struct ChatLogEntry
+    {
+        uint32_t             seq = 0;
+        std::vector<uint8_t> packet;  // full ChatSync wire packet (ready to send)
+    };
+
     class FeedServer
     {
     public:
@@ -180,6 +188,10 @@ namespace eighty
         void HandlePacket(ENetPeer* peer, ENetPacket* packet);
         void HandleIdentify(ENetPeer* peer, ENetPacket* packet);
         void HandleChatResponse(ENetPeer* peer, ENetPacket* packet);
+        void HandleChatSyncRequest(ENetPeer* peer, ENetPacket* packet);
+
+        // Store a ChatSync packet in the replay log (assigns sequence number)
+        uint32_t LogChatMessage(const uint8_t* data, size_t len);
 
         NetFeedConfig       config_;
         ENetHost*           host_ = nullptr;
@@ -205,6 +217,12 @@ namespace eighty
         };
         mutable std::mutex                     reliableQueueMutex_;
         std::vector<ServerQueuedPacket>        reliableQueue_;
+
+        // Chat replay log — ring buffer of recent chat messages for recovery
+        static constexpr size_t kChatLogCapacity = 500;
+        mutable std::mutex                     chatLogMutex_;
+        std::vector<ChatLogEntry>              chatLog_;
+        uint32_t                               chatLogSeq_ = 0;
     };
 
 
@@ -217,7 +235,9 @@ namespace eighty
                                                        const std::string& message,
                                                        const std::string& systemPrompt)>;
         // Chat sync: received when any chat message is broadcast to all clients
-        using ChatSyncCallback = std::function<void(const std::string& role,
+        // seq = server-assigned sequence number for gap detection
+        using ChatSyncCallback = std::function<void(uint32_t seq,
+                                                    const std::string& role,
                                                     const std::string& content,
                                                     int64_t timestamp)>;
         // Stream: raw binary packet (ScreenFrame or AudioChunk) from server
@@ -254,6 +274,13 @@ namespace eighty
         // Broadcast a chat message to all other clients via server relay.
         // Thread-safe. The server rebroadcasts to all peers except the sender.
         void SendChatSync(const std::string& role, const std::string& content, int64_t timestamp);
+
+        // Request missed chat messages from the server (recovery after reconnect).
+        // Thread-safe. The server replays all messages with seq > lastSeq.
+        void RequestChatSync(uint32_t lastSeq);
+
+        // Last received chat sync sequence number (for recovery)
+        uint32_t GetLastSyncSeq() const { return lastSyncSeq_.load(); }
 
         // Queue a raw stream packet to send to the server (host client only, for relay).
         // Thread-safe: can be called from any thread; queued and sent on the network thread.
@@ -314,6 +341,9 @@ namespace eighty
         std::string savedHost_;
         uint16_t    savedPort_ = 0;
         std::atomic<int>    reconnectAttempts_{0};
+
+        // Chat sync recovery: last received sequence number
+        std::atomic<uint32_t> lastSyncSeq_{0};
     };
 
 } // namespace eighty

@@ -52,9 +52,9 @@ namespace eighty
             }
         }
 
-        // Wire up chat sync: server broadcasts chat messages to us
+        // Wire up chat sync: server broadcasts chat messages to us (with seq for recovery)
         feedClient_.SetChatSyncCallback(
-            [this](const std::string& role, const std::string& content, int64_t timestamp)
+            [this](uint32_t /*seq*/, const std::string& role, const std::string& content, int64_t timestamp)
             {
                 ChatMessage msg;
                 msg.role      = role;

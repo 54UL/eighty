@@ -2,6 +2,7 @@
 
 #include <UI/UIContext.hpp>
 #include <Capture/CaptureStream.hpp>
+#include <Audio/AudioPlaybackService.hpp>
 #include <imgui.h>
 #include <chrono>
 #include <cstdint>
@@ -13,7 +14,7 @@ namespace eighty
     class ScreenViewerPanel
     {
     public:
-        explicit ScreenViewerPanel(UIContext& ctx, CaptureStream& stream);
+        ScreenViewerPanel(UIContext& ctx, CaptureStream& stream, AudioPlaybackService* playback = nullptr);
         ~ScreenViewerPanel();
 
         void Draw(bool* open);
@@ -24,6 +25,7 @@ namespace eighty
         void DrawPlaceholder(ImVec2 avail);
         void DrawStallOverlay(ImVec2 avail, float stallSec);
         void DrawStats();
+        void DrawAudioControls();
         void UpdateTexture();
         void ApplyConfig();
         void StartSharing(FeedClient* feedClient);
@@ -42,8 +44,9 @@ namespace eighty
         // Which stream to display frames from
         CaptureStream& DisplayStream() const;
 
-        UIContext&      ctx_;
-        CaptureStream& stream_;          // primary: capture/send + 1-way receive
+        UIContext&              ctx_;
+        CaptureStream&         stream_;          // primary: capture/send + 1-way receive
+        AudioPlaybackService*  playback_ = nullptr;
 
         // 2-way: separate receive stream so capture and receive don't conflict
         std::unique_ptr<CaptureStream> remoteStream_;
@@ -74,6 +77,10 @@ namespace eighty
 
         // Panel-local config
         bool  cfgTwoWay_         = false;  // 2-way screen sharing
+
+        // Audio playback state
+        float playbackVolume_    = 1.0f;
+        bool  playbackMuted_     = false;
 
         void UpdateViewportRegion(ImVec2 avail);
     };

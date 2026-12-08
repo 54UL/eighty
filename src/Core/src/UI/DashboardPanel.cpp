@@ -398,26 +398,22 @@ namespace eighty
         if (!ctx_.engine) return;
 
         auto& td = ctx_.engine->threadDebugInfo_;
+        float frameMs = td.updatePhaseMs + td.presentPhaseMs;
+        float fps = frameMs > 0.f ? 1000.f / frameMs : 0.f;
 
-        ImGui::Text("Main: %.2f ms", td.mainThread.durationMs);
-        ImGui::Text("Render: %.2f ms", td.rendering.durationMs);
-        ImGui::Text("Frame: %.2f ms", td.updatePhaseMs + td.presentPhaseMs);
-
-        float fps = (td.updatePhaseMs + td.presentPhaseMs > 0.f)
-            ? 1000.f / (td.updatePhaseMs + td.presentPhaseMs) : 0.f;
-        ImGui::Text("FPS: %.0f", fps);
-
-        ImGui::PlotLines("Frame##plot", td.frameHistory.data(),
-                         (int)td.frameHistory.size(), td.historyOffset,
-                         nullptr, 0.f, 33.3f, ImVec2(0, 50));
+        ImGui::Text("%.0f FPS  |  %.1f ms  |  Main %.2f ms  |  Render %.2f ms",
+                    fps, frameMs, td.mainThread.durationMs, td.rendering.durationMs);
 
         if (ctx_.telemetry)
         {
             int upH = (int)(ctx_.telemetry->uptimeSec / 3600.f);
             int upM = (int)(std::fmod(ctx_.telemetry->uptimeSec, 3600.f) / 60.f);
             int upS = (int)std::fmod(ctx_.telemetry->uptimeSec, 60.f);
-            ImGui::Text("Uptime: %02d:%02d:%02d", upH, upM, upS);
+            ImGui::SameLine(0, 16);
+            ImGui::TextDisabled("Uptime: %02d:%02d:%02d", upH, upM, upS);
         }
+
+        ImGui::TextDisabled("(detailed graphs in Stats panel)");
     }
 
     void DashboardPanel::DrawTelemetry()
@@ -461,36 +457,20 @@ namespace eighty
             return;
         }
 
-        if (ImGui::BeginTable("##threads", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+        ImGui::Text("%zu worker thread(s)", status.size());
+        for (auto& info : status)
         {
-            ImGui::TableSetupColumn("Name");
-            ImGui::TableSetupColumn("State");
-            ImGui::TableSetupColumn("Iterations");
-            ImGui::TableSetupColumn("Last (ms)");
-            ImGui::TableHeadersRow();
-
-            for (auto& info : status)
+            const char* stateStr = "?";
+            switch (info.state)
             {
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::Text("%s", info.name.c_str());
-                ImGui::TableNextColumn();
-                const char* stateStr = "?";
-                switch (info.state)
-                {
-                    case WorkerThread::State::Idle:     stateStr = "Idle"; break;
-                    case WorkerThread::State::Running:  stateStr = "Running"; break;
-                    case WorkerThread::State::Stopping: stateStr = "Stopping"; break;
-                    case WorkerThread::State::Stopped:  stateStr = "Stopped"; break;
-                }
-                ImGui::Text("%s", stateStr);
-                ImGui::TableNextColumn();
-                ImGui::Text("%lld", (long long)info.iterations);
-                ImGui::TableNextColumn();
-                ImGui::Text("%.2f", info.lastDurationMs);
+                case WorkerThread::State::Idle:     stateStr = "Idle"; break;
+                case WorkerThread::State::Running:  stateStr = "Running"; break;
+                case WorkerThread::State::Stopping: stateStr = "Stopping"; break;
+                case WorkerThread::State::Stopped:  stateStr = "Stopped"; break;
             }
-            ImGui::EndTable();
+            ImGui::BulletText("%s [%s] %.2fms", info.name.c_str(), stateStr, info.lastDurationMs);
         }
+        ImGui::TextDisabled("(detailed table in Stats panel)");
     }
 
     void DashboardPanel::DrawEnvironment()

@@ -42,9 +42,13 @@ namespace eighty
 
             while (running_ && std::chrono::steady_clock::now() < deadline)
             {
+                // The idle callback (FeedServer::Poll) blocks up to 1ms inside
+                // enet_host_service, so no additional sleep is needed here.
+                // This keeps relay latency under 1ms while avoiding busy-spin.
                 if (idleCallback_)
                     idleCallback_();
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
 

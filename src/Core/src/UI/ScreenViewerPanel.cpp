@@ -10,8 +10,8 @@
 namespace eighty
 {
 
-    ScreenViewerPanel::ScreenViewerPanel(UIContext& ctx, CaptureStream& stream)
-        : ctx_(ctx), stream_(stream)
+    ScreenViewerPanel::ScreenViewerPanel(UIContext& ctx, CaptureStream& stream, AudioPlaybackService* playback)
+        : ctx_(ctx), stream_(stream), playback_(playback)
     {}
 
     ScreenViewerPanel::~ScreenViewerPanel()
@@ -180,6 +180,7 @@ namespace eighty
         DrawToolbar();
         UpdateTexture();
         DrawViewer();
+        DrawAudioControls();
         DrawStats();
 
         ImGui::End();
@@ -594,6 +595,57 @@ namespace eighty
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 0.8f, 0.3f, 1.f));
         CenteredSpinner(buf, avail, centerY);
         ImGui::PopStyleColor();
+    }
+
+    // ------------------------------------------------------------------
+    // Audio playback controls (only shown when receiving)
+    // ------------------------------------------------------------------
+
+    void ScreenViewerPanel::DrawAudioControls()
+    {
+        if (!playback_ || !receiving_) return;
+
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 2));
+
+        auto info = playback_->GetInfo();
+        bool isPlaying = (info.state == AudioPlaybackState::Playing);
+
+        // Mute toggle
+        if (ImGui::SmallButton(playbackMuted_ ? "Unmute" : "Mute"))
+        {
+            playbackMuted_ = !playbackMuted_;
+            playback_->SetVolume(playbackMuted_ ? 0.f : playbackVolume_);
+        }
+
+        ImGui::SameLine();
+
+        // Volume slider
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::SliderFloat("##PlaybackVol", &playbackVolume_, 0.f, 1.f, "Vol %.0f%%",
+                               ImGuiSliderFlags_AlwaysClamp))
+        {
+            if (!playbackMuted_)
+                playback_->SetVolume(playbackVolume_);
+        }
+
+        // Level meter
+        if (isPlaying)
+        {
+            ImGui::SameLine();
+            float normalizedLevel = (info.levelDb + 60.f) / 60.f;
+            normalizedLevel = std::clamp(normalizedLevel, 0.f, 1.f);
+            ImGui::ProgressBar(normalizedLevel, ImVec2(60, 14), "");
+            ImGui::SameLine(0, 4);
+            ImGui::TextDisabled("%.0f dB", info.levelDb);
+        }
+
+        ImGui::SameLine(0, 12);
+        if (isPlaying)
+            ImGui::TextColored(ImVec4(0.3f, 0.8f, 0.3f, 1.f), "Audio: %s", info.deviceName.c_str());
+        else
+            ImGui::TextDisabled("Audio: idle");
+
+        ImGui::PopStyleVar();
     }
 
     // ------------------------------------------------------------------

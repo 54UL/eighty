@@ -14,11 +14,13 @@
 #include <UI/AppConfig.hpp>
 #include <UI/KeybindingPanel.hpp>
 #include <UI/ScreenViewerPanel.hpp>
+#include <UI/StatsPanel.hpp>
 #include <Capture/CaptureStream.hpp>
 #include <Service/IAppService.hpp>
 #include <Service/LocalAppService.hpp>
 #include <Service/RemoteAppService.hpp>
 #include <Audio/AudioService.hpp>
+#include <Audio/AudioPlaybackService.hpp>
 #include <Speech/SpeechService.hpp>
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -56,6 +58,7 @@ namespace eighty
         void PushToast(const std::string& msg, const ImVec4& color, float duration = 5.f);
         void RenderToasts();
         void ShowAudioSpeechSettings();
+        void ShowAudioPlaybackSettings();
         void ShowStreamSettings();
         void PollSpeechResults();
 
@@ -71,6 +74,7 @@ namespace eighty
         bool showChatHistory_     = true;
         bool showServerLauncher_  = false;
         bool showScreenViewer_    = false;
+        bool showStats_           = false;
         bool dockLayoutBuilt_     = false;
 
         std::unique_ptr<HttpClient>   httpClient_;
@@ -93,6 +97,7 @@ namespace eighty
         std::unique_ptr<ChatHistoryPanel>    chatHistoryPanel_;
         std::unique_ptr<KeybindingPanel>     keybindingPanel_;
         std::unique_ptr<ScreenViewerPanel>   screenViewerPanel_;
+        std::unique_ptr<StatsPanel>          statsPanel_;
 
         // Service layer (local or remote)
         std::unique_ptr<LocalAppService>     localService_;
@@ -100,9 +105,10 @@ namespace eighty
         IAppService*                         activeService_ = nullptr;
 
         // Audio & Speech services
-        std::unique_ptr<AudioService>   audioService_;
-        std::unique_ptr<SpeechService>  speechService_;
-        std::unique_ptr<CaptureStream>  captureStream_;
+        std::unique_ptr<AudioService>          audioService_;
+        std::unique_ptr<AudioPlaybackService>  playbackService_;
+        std::unique_ptr<SpeechService>         speechService_;
+        std::unique_ptr<CaptureStream>         captureStream_;
 
         // Clipboard-to-chat: sends copied text to chat while app is unfocused
         std::string lastClipboard_;
@@ -110,7 +116,8 @@ namespace eighty
         void PollClipboard();
 
         // Audio device selection (moved from static local)
-        int selectedAudioDevice_ = -1;
+        int selectedAudioDevice_    = -1;
+        int selectedPlaybackDevice_ = -1;
 
     };
 

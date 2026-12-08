@@ -9,6 +9,8 @@
 #include <Audio/WasapiCapture.hpp>
 #include <Audio/MiniAudioCapture.hpp>
 #include <Audio/PortAudioCapture.hpp>
+#include <Audio/SDL2AudioPlayback.hpp>
+#include <Audio/WasapiPlayback.hpp>
 #include <Speech/VoskRecognizer.hpp>
 #include <Speech/WhisperRecognizer.hpp>
 #include <spdlog/spdlog.h>
@@ -206,6 +208,11 @@ namespace eighty
         audioService_->RegisterBackend(std::make_unique<MiniAudioCapture>());
         audioService_->RegisterBackend(std::make_unique<PortAudioCapture>());
 
+        // Audio playback service
+        playbackService_ = std::make_unique<AudioPlaybackService>();
+        playbackService_->RegisterBackend(std::make_unique<SDL2AudioPlayback>());
+        playbackService_->RegisterBackend(std::make_unique<WasapiPlayback>());
+
         speechService_ = std::make_unique<SpeechService>(*audioService_, engine_->threadRegistry_);
         speechService_->RegisterEngine(std::make_unique<VoskRecognizer>());
         speechService_->RegisterEngine(std::make_unique<WhisperRecognizer>());
@@ -220,6 +227,7 @@ namespace eighty
         // Capture stream service
         captureStream_ = std::make_unique<CaptureStream>();
         captureStream_->SetThreadRegistry(&engine_->threadRegistry_);
+        captureStream_->SetPlaybackService(playbackService_.get());
 
         // Create panels
         dashboardPanel_      = std::make_unique<DashboardPanel>(ctx_);
@@ -227,7 +235,11 @@ namespace eighty
         chatPanel_           = std::make_unique<ChatPanel>(ctx_, engine_->threadRegistry_, chatHistory_);
         chatHistoryPanel_    = std::make_unique<ChatHistoryPanel>(chatHistory_);
         keybindingPanel_     = std::make_unique<KeybindingPanel>(config_);
-        screenViewerPanel_   = std::make_unique<ScreenViewerPanel>(ctx_, *captureStream_);
+        screenViewerPanel_   = std::make_unique<ScreenViewerPanel>(ctx_, *captureStream_, playbackService_.get());
+
+        statsPanel_ = std::make_unique<StatsPanel>(ctx_);
+        statsPanel_->SetCaptureStream(captureStream_.get());
+        statsPanel_->SetPlaybackService(playbackService_.get());
 
         // Seed clipboard sequence so current content doesn't fire on first unfocus
         {
@@ -300,6 +312,9 @@ namespace eighty
 
         if (showScreenViewer_)
             screenViewerPanel_->Draw(&showScreenViewer_);
+
+        if (showStats_)
+            statsPanel_->Draw(&showStats_);
 
         RenderToasts();
     }
@@ -408,6 +423,7 @@ namespace eighty
             ImGui::MenuItem("Dashboard",      nullptr, &showDashboard_);
             ImGui::MenuItem("Server Launcher", nullptr, &showServerLauncher_);
             ImGui::MenuItem("Screen Viewer",   nullptr, &showScreenViewer_);
+            ImGui::MenuItem("Stats",           nullptr, &showStats_);
             ImGui::Separator();
             ImGui::MenuItem("Threads Debugger", nullptr, &showThreadsDebugger_);
             ImGui::MenuItem("Style Editor",     nullptr, &showStyleEditor_);
@@ -560,6 +576,12 @@ namespace eighty
         // Audio & Speech settings with live status
         if (audioService_ && speechService_)
             ShowAudioSpeechSettings();
+
+        ImGui::Separator();
+
+        // Audio Playback settings
+        if (playbackService_)
+            ShowAudioPlaybackSettings();
 
         ImGui::Separator();
 
@@ -780,6 +802,150 @@ namespace eighty
 
         if (changed)
             captureStream_->SetConfig(cfg);
+    }
+
+    void UI::ShowAudioPlaybackSettings()
+    {
+        if (!ImGui::CollapsingHeader("Audio Playback"))
+            return;
+
+        auto info = playbackService_->GetInfo();
+
+        // Status indicator
+        ImVec4 stateColor;
+        const char* stateLabel;
+        switch (info.state) {
+            case AudioPlaybackState::Playing:
+                stateColor = ui::kColorConnected; stateLabel = "PLAYING"; break;
+            case AudioPlaybackState::Error:
+                stateColor = ui::kColorError; stateLabel = "ERROR"; break;
+            case AudioPlaybackState::Unavailable:
+                stateColor = ui::kColorDisabled; stateLabel = "UNAVAILABLE"; break;
+            default:
+                stateColor = ui::kColorNeutral; stateLabel = "IDLE"; break;
+        }
+        ImGui::TextColored(stateColor, "[%s]", stateLabel);
+        ImGui::SameLine();
+        ImGui::Text("Backend: %s", info.backendName.c_str());
+
+        if (info.state == AudioPlaybackState::Playing)
+        {
+            ImGui::SameLine();
+            float normalizedLevel = (info.levelDb + 60.f) / 60.f;
+            if (normalizedLevel < 0.f) normalizedLevel = 0.f;
+            if (normalizedLevel > 1.f) normalizedLevel = 1.f;
+            ImGui::ProgressBar(normalizedLevel, ImVec2(80, 14), "");
+            ImGui::SameLine();
+            ImGui::Text("%.0f dB | %s", info.levelDb, info.deviceName.c_str());
+        }
+
+        if (!info.error.empty())
+            ImGui::TextColored(ui::kColorError, "  %s", info.error.c_str());
+
+        // Backend selector
+        auto backendNames = playbackService_->AvailableBackendNames();
+        if (!backendNames.empty())
+        {
+            std::string current = playbackService_->ActiveBackendName();
+            if (ImGui::BeginCombo("Playback Backend", current.c_str()))
+            {
+                for (auto& name : backendNames)
+                {
+                    bool selected = (name == current);
+                    if (ImGui::Selectable(name.c_str(), selected))
+                    {
+                        playbackService_->StopPlayback();
+                        playbackService_->SetActiveBackend(name);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+
+        // Output device selector
+        auto devices = playbackService_->EnumerateDevices();
+        if (!devices.empty())
+        {
+            std::string currentDev;
+            if (selectedPlaybackDevice_ < 0)
+                currentDev = "Default";
+            else
+            {
+                for (auto& d : devices)
+                    if (d.index == selectedPlaybackDevice_)
+                        currentDev = d.name;
+                if (currentDev.empty()) currentDev = "Default";
+            }
+
+            if (ImGui::BeginCombo("Output Device", currentDev.c_str()))
+            {
+                if (ImGui::Selectable("Default", selectedPlaybackDevice_ == -1))
+                {
+                    selectedPlaybackDevice_ = -1;
+                    playbackService_->SetSelectedDevice(-1);
+                }
+
+                ImGui::Separator();
+                for (auto& d : devices)
+                {
+                    std::string label = d.name;
+                    if (d.isDefault) label += " *";
+                    if (ImGui::Selectable(label.c_str(), d.index == selectedPlaybackDevice_))
+                    {
+                        selectedPlaybackDevice_ = d.index;
+                        playbackService_->SetSelectedDevice(d.index);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+
+        // Volume slider
+        float volume = playbackService_->GetVolume();
+        if (ImGui::SliderFloat("Playback Volume", &volume, 0.f, 1.f, "%.0f%%"))
+            playbackService_->SetVolume(volume);
+
+        // Test audio button
+        if (!playbackService_->IsPlaying())
+        {
+            if (ImGui::Button("Test Audio"))
+            {
+                playbackService_->StartPlayback(-1, 16000, 1);
+
+                // Generate a short 440Hz sine tone (0.5s)
+                constexpr int kSampleRate = 16000;
+                constexpr int kDuration   = kSampleRate / 2;  // 0.5 seconds
+                std::vector<int16_t> tone(kDuration);
+                for (int i = 0; i < kDuration; ++i)
+                {
+                    float t = static_cast<float>(i) / static_cast<float>(kSampleRate);
+                    float sample = std::sin(2.0f * 3.14159265f * 440.0f * t) * 0.3f;
+                    tone[i] = static_cast<int16_t>(sample * 32767.0f);
+                }
+                playbackService_->WriteSamples(tone.data(), tone.size());
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Play a short test tone through the selected output device.");
+        }
+        else
+        {
+            if (ImGui::Button("Stop Playback"))
+                playbackService_->StopPlayback();
+        }
+
+        // All backends status
+        if (ImGui::TreeNode("All Playback Backends"))
+        {
+            for (auto& b : playbackService_->GetBackends())
+            {
+                auto bInfo = b->GetInfo();
+                ImVec4 col = b->IsAvailable() ? ui::kColorConnected : ui::kColorDisabled;
+                ImGui::TextColored(col, "  %s: %s",
+                    b->Name().c_str(),
+                    b->IsAvailable() ? "Available" : bInfo.error.c_str());
+            }
+            ImGui::TreePop();
+        }
     }
 
     void UI::PollSpeechResults()

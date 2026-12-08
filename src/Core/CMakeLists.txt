@@ -40,9 +40,14 @@ set(EIGHTY_CORE_HEADERS
     # Audio
     include/Audio/AudioDevice.hpp
     include/Audio/IAudioCapture.hpp
+    include/Audio/IAudioPlayback.hpp
     include/Audio/AudioService.hpp
+    include/Audio/AudioPlaybackService.hpp
+    include/Audio/AudioCaptureTap.hpp
     include/Audio/SDL2AudioCapture.hpp
+    include/Audio/SDL2AudioPlayback.hpp
     include/Audio/WasapiCapture.hpp
+    include/Audio/WasapiPlayback.hpp
     include/Audio/MiniAudioCapture.hpp
     include/Audio/PortAudioCapture.hpp
     # Speech
@@ -84,8 +89,11 @@ set(EIGHTY_CORE_SOURCES
     src/AI/ClaudeChat.cpp
     # Audio
     src/Audio/AudioService.cpp
+    src/Audio/AudioPlaybackService.cpp
     src/Audio/SDL2AudioCapture.cpp
+    src/Audio/SDL2AudioPlayback.cpp
     src/Audio/WasapiCapture.cpp
+    src/Audio/WasapiPlayback.cpp
     # Speech
     src/Speech/SpeechService.cpp
     src/Speech/VoskRecognizer.cpp
@@ -135,6 +143,7 @@ if(NOT EIGHTY_HEADLESS)
         include/UI/AppConfig.hpp
         include/UI/KeybindingPanel.hpp
         include/UI/ScreenViewerPanel.hpp
+        include/UI/StatsPanel.hpp
         include/UI/SyntaxHighlight.hpp
         # IMGUI LIBRARY HEADERS
         external/imgui/imgui.h
@@ -167,6 +176,7 @@ if(NOT EIGHTY_HEADLESS)
         src/UI/AppConfig.cpp
         src/UI/KeybindingPanel.cpp
         src/UI/ScreenViewerPanel.cpp
+        src/UI/StatsPanel.cpp
         src/UI/SyntaxHighlight.cpp
         # IMGUI LIBRARY SOURCES
         external/imgui/imgui.cpp

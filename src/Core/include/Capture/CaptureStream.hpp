@@ -7,6 +7,7 @@
 #include <Audio/OpusCodec.hpp>
 #include <Net/UdpFeed.hpp>
 #include <Audio/AudioService.hpp>
+#include <Audio/AudioPlaybackService.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -77,6 +78,9 @@ namespace eighty
         uint32_t GetFrameSeq() const { return frameSeq_.load(); }
         float GetCaptureFps() const { return captureFps_.load(); }
 
+        // --- Audio playback (receiver side) ---
+        void SetPlaybackService(AudioPlaybackService* svc);
+
         // --- Access latest audio chunk ---
         AudioChunk GetLatestAudioChunk() const;
 
@@ -127,7 +131,8 @@ namespace eighty
         FeedServer*   server_ = nullptr;
         FeedClient*   client_ = nullptr;
         FeedClient*   hostClient_ = nullptr;
-        AudioService* audioService_ = nullptr;
+        AudioService*         audioService_ = nullptr;
+        AudioPlaybackService* playbackService_ = nullptr;
 
         // Capture/audio threads (raw threads or WorkerThread via registry)
         std::thread         captureThread_;
