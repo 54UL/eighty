@@ -85,9 +85,35 @@ namespace eighty
 
     void CaptureStream::SetConfig(const CaptureStreamConfig& cfg)
     {
-        std::lock_guard<std::mutex> lock(configMutex_);
-        config_ = cfg;
-        config_.targetFps = std::clamp(config_.targetFps, 1, 144);
+        CaptureStreamConfig oldCfg;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            oldCfg = config_;
+            config_ = cfg;
+            config_.targetFps = std::clamp(config_.targetFps, 1, 144);
+        }
+
+        // Reset H264 state when codec or backend changes so the new codec takes effect.
+        // Wait for any pending encode to finish first to avoid use-after-free on the pool thread.
+        if (cfg.videoCodec != oldCfg.videoCodec || cfg.h264Backend != oldCfg.h264Backend)
+        {
+            for (int i = 0; i < 500 && encodePending_.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+            h264Failed_ = false;
+            h264Encoder_.reset();
+            oh264Encoder_.reset();
+            encoderInitW_ = encoderInitH_ = 0;
+            spdlog::info("[CaptureStream] Codec config changed (video={}, backend={}), encoders reset",
+                         cfg.videoCodec == VideoCodec::H264 ? "H264" : "JPEG",
+                         cfg.h264Backend == H264Backend::OpenH264 ? "OpenH264" : "MF");
+        }
+
+        // Reset Opus encoder when audio codec changes
+        if (cfg.audioCodec != oldCfg.audioCodec)
+        {
+            opusEncoder_.reset();
+        }
     }
 
     void CaptureStream::SetPlaybackService(AudioPlaybackService* svc)
@@ -171,7 +197,10 @@ namespace eighty
             }
         }
 
-        if (cfg.audioEnabled && audioService_)
+        // Always start the audio worker when audioService is available.
+        // AudioOnce checks config.audioEnabled dynamically, allowing live toggle
+        // without restarting capture.
+        if (audioService_)
         {
             if (threadRegistry_)
             {
@@ -857,6 +886,7 @@ namespace eighty
         }
 
         CompressedFrame frameCopy;
+        std::chrono::steady_clock::time_point arrivalTime;
         {
             std::lock_guard<std::mutex> lock(frameMutex_);
             if (!needsDecode_ || latestFrame_.data.empty())
@@ -865,10 +895,11 @@ namespace eighty
                 return;
             }
             frameCopy = std::move(latestFrame_);
+            arrivalTime = frameArrivalTime_;
             needsDecode_ = false;
         }
 
-        threadRegistry_->Submit([this, frame = std::move(frameCopy)]() mutable {
+        threadRegistry_->Submit([this, frame = std::move(frameCopy), arrivalTime]() mutable {
             int fw = frame.width, fh = frame.height;
             std::vector<uint8_t> rgb;
 
@@ -910,6 +941,8 @@ namespace eighty
 
             decodeCount_++;
             decodedSeq_ = frame.seq;  // signal UI that decoded data is ready
+            decodeDelayMs_ = std::chrono::duration<float, std::milli>(
+                std::chrono::steady_clock::now() - arrivalTime).count();
             decoding_ = false;
 
             // If a newer frame arrived while decoding, chain next decode
@@ -1054,6 +1087,7 @@ namespace eighty
             std::lock_guard<std::mutex> lock(frameMutex_);
             latestFrame_ = std::move(frame);
             needsDecode_ = true;
+            frameArrivalTime_ = std::chrono::steady_clock::now();
         }
         frameSeq_ = seq;
 

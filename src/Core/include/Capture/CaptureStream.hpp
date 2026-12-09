@@ -105,6 +105,8 @@ namespace eighty
         int GetDecodeSkips() const { return decodeSkips_.load(); }
         int GetDecodeCount() const { return decodeCount_.load(); }
         float GetNetworkSendFps() const { return networkSendFps_.load(); }
+        // Receive-side: ms from frame arrival to decode complete (processing delay)
+        float GetDecodeDelayMs() const { return decodeDelayMs_.load(); }
 
         int GetScreenWidth() const;
         int GetScreenHeight() const;
@@ -176,6 +178,7 @@ namespace eighty
         int                  rawWidth_ = 0;
         int                  rawHeight_ = 0;
         bool                 needsDecode_ = false;
+        std::chrono::steady_clock::time_point frameArrivalTime_;  // when HandleScreenFrame stored the frame
         std::atomic<uint32_t> frameSeq_{0};
         std::atomic<uint32_t> decodedSeq_{0};  // bumped after decode, not on compressed arrival
 
@@ -205,6 +208,7 @@ namespace eighty
         std::atomic<int64_t> lastAudioChunkMs_{0};  // ms since epoch of last received audio chunk
         std::atomic<AudioCodec> lastReceivedAudioCodec_{AudioCodec::PCM};
         std::atomic<int>    lastAudioChunkBytes_{0};
+        std::atomic<float>  decodeDelayMs_{0.f};  // ms from frame arrival to decode complete
 
         // Capture backend
         std::unique_ptr<IScreenCapture> capture_;

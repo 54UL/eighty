@@ -77,11 +77,13 @@ namespace eighty
 
         ApplyConfig();
 
-        // Start audio capture if enabled and service available (must be capturing for AudioOnce to read)
-        if (audioStreamEnabled_ && audioCapture_ && !audioCapture_->IsCapturing())
+        // Start audio capture if service available (must be capturing for AudioOnce to read)
+        if (audioCapture_ && !audioCapture_->IsCapturing())
             audioCapture_->StartCapture();
 
-        stream_.StartCapture(nullptr, audioStreamEnabled_ ? audioCapture_ : nullptr, feedClient);
+        // Always pass audioCapture_ so the audio worker can be toggled via config
+        // without restarting capture. AudioOnce checks config.audioEnabled dynamically.
+        stream_.StartCapture(nullptr, audioCapture_, feedClient);
         sharing_ = true;
 
         spdlog::info("[ScreenViewer] Started sharing (network={})", feedClient != nullptr);
@@ -266,24 +268,24 @@ namespace eighty
             // Audio streaming toggle (host side)
             if (sharing_ && CanShare())
             {
+                // Sync with config in case Settings panel changed it
+                audioStreamEnabled_ = stream_.GetConfig().audioEnabled;
+
                 ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
-                if (ImGui::SmallButton(audioStreamEnabled_ ? "Audio On" : "Audio Off"))
+                if (ImGui::SmallButton(audioStreamEnabled_ ? "Audio: ON" : "Audio: OFF"))
                 {
                     audioStreamEnabled_ = !audioStreamEnabled_;
 
-                    // Restart capture with/without audio to start/stop the audio worker
-                    FeedClient* fc = connected ? GetRemoteFeedClient() : nullptr;
-                    stream_.StopCapture();
-
+                    // Audio worker is always running — just toggle config
                     auto cfg = stream_.GetConfig();
                     cfg.audioEnabled = audioStreamEnabled_;
                     stream_.SetConfig(cfg);
 
+                    // Ensure system audio capture is running when enabling
                     if (audioStreamEnabled_ && audioCapture_ && !audioCapture_->IsCapturing())
                         audioCapture_->StartCapture();
 
-                    stream_.StartCapture(nullptr, audioStreamEnabled_ ? audioCapture_ : nullptr, fc);
-                    spdlog::info("[ScreenViewer] Audio streaming {}", audioStreamEnabled_ ? "enabled" : "disabled");
+                    spdlog::info("[ScreenViewer] Audio streaming toggled -> {}", audioStreamEnabled_ ? "enabled" : "disabled");
                 }
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Toggle audio streaming with screen share");
@@ -783,8 +785,14 @@ namespace eighty
                 if (latency >= 0.f)
                 {
                     ImGui::SameLine(0, 12);
-                    ImGui::TextDisabled("%.0fms", latency);
+                    ImGui::TextDisabled("RTT %.0fms", latency);
                 }
+            }
+            float decDelay = display.GetDecodeDelayMs();
+            if (decDelay > 0.f)
+            {
+                ImGui::SameLine(0, 8);
+                ImGui::TextDisabled("dec %.0fms", decDelay);
             }
         }
         else

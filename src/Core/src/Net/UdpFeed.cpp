@@ -118,6 +118,8 @@ namespace eighty
                 stats_.streamFramesRelayed++;
                 stats_.streamBytesRelayed += pktData.size();
             }
+            if (!batch.empty())
+                enet_host_flush(host_);
         }
 
         // Drain reliable packets queued from other threads (chat relay, broadcast)
@@ -448,6 +450,9 @@ namespace eighty
             }
             if (!targets.empty())
             {
+                // Flush immediately so relayed frames aren't stuck until next Poll() cycle
+                enet_host_flush(host_);
+
                 if (msgType == NetMsgType::AudioChunk)
                 {
                     stats_.audioChunksRelayed++;

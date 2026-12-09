@@ -213,6 +213,10 @@ namespace eighty
         // Platform-specific initialization (must come after SDL window exists)
         platform_->Init(window_);
 
+        // Re-apply platform-dependent settings that were set before hwnd was available
+        SetAlwaysOnTop(alwaysOnTop_);
+        SetExcludeFromCapture(excludeFromCapture_);
+
         // Register default global hotkeys
         platform_->RegisterGlobalHotkey(1, 0x75);  // VK_F6
         platform_->RegisterGlobalHotkey(2, 0x72);  // VK_F3
