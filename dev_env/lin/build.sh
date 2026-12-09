@@ -71,11 +71,19 @@ if [ ! -d "$BUILD_DIR" ] || $CLEAN; then
         OVERLAY_ARG="-DVCPKG_OVERLAY_PORTS=$PROJECT_ROOT/overlay-ports"
     fi
 
+    # When headless, disable vcpkg default features (gui) so it won't
+    # try to install SDL2, GLEW, OpenGL, Opus, OpenH264, etc.
+    VCPKG_FEATURES_ARGS=""
+    if [ "$HEADLESS" = "ON" ]; then
+        VCPKG_FEATURES_ARGS="-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON"
+    fi
+
     cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
         -G "$CMAKE_GENERATOR" \
         -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
         -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
         ${OVERLAY_ARG:+$OVERLAY_ARG} \
+        ${VCPKG_FEATURES_ARGS:+$VCPKG_FEATURES_ARGS} \
         -DEIGHTY_HEADLESS="$HEADLESS"
 fi
 

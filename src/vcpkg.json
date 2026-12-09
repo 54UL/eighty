@@ -11,14 +11,12 @@
       "cpp-httplib",
       "enet",
       "ixwebsocket",
-      "openssl",
-      "opus",
-      "openh264"
+      "openssl"
     ],
     "default-features": ["gui"],
     "features": {
       "gui": {
-        "description": "Build with graphics (SDL2, OpenGL, ImGui, Charts, UI)",
+        "description": "Build with graphics, capture, codecs, and UI",
         "dependencies": [
           {
             "name": "sdl2",
@@ -33,7 +31,9 @@
           "glew",
           "glm",
           "stb",
-          "gtest"
+          "gtest",
+          "opus",
+          "openh264"
         ]
       }
     }

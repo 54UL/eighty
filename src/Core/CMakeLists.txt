@@ -37,24 +37,6 @@ set(EIGHTY_CORE_HEADERS
     include/AI/IChatProvider.hpp
     include/AI/ClaudeChat.hpp
     include/AI/PromptTemplate.hpp
-    # Audio
-    include/Audio/AudioDevice.hpp
-    include/Audio/IAudioCapture.hpp
-    include/Audio/IAudioPlayback.hpp
-    include/Audio/AudioService.hpp
-    include/Audio/AudioPlaybackService.hpp
-    include/Audio/AudioCaptureTap.hpp
-    include/Audio/SDL2AudioCapture.hpp
-    include/Audio/SDL2AudioPlayback.hpp
-    include/Audio/WasapiCapture.hpp
-    include/Audio/WasapiPlayback.hpp
-    include/Audio/MiniAudioCapture.hpp
-    include/Audio/PortAudioCapture.hpp
-    # Speech
-    include/Speech/ISpeechRecognizer.hpp
-    include/Speech/SpeechService.hpp
-    include/Speech/VoskRecognizer.hpp
-    include/Speech/WhisperRecognizer.hpp
     # Net
     include/Net/UdpFeed.hpp
     include/Net/IWebSocketClient.hpp
@@ -67,15 +49,7 @@ set(EIGHTY_CORE_HEADERS
     include/Service/IAppService.hpp
     include/Service/LocalAppService.hpp
     include/Service/RemoteAppService.hpp
-    # Capture
-    include/Capture/IScreenCapture.hpp
-    include/Capture/ScreenCapture.hpp
-    include/Capture/DxgiScreenCapture.hpp
-    include/Capture/H264Codec.hpp
-    include/Capture/OpenH264Codec.hpp
-    include/Capture/CaptureStream.hpp
-    # Audio codecs
-    include/Audio/OpusCodec.hpp)
+)
 
 set(EIGHTY_CORE_SOURCES
     src/Framework.cpp
@@ -87,17 +61,6 @@ set(EIGHTY_CORE_SOURCES
     src/Db/MigrationRunner.cpp
     # AI
     src/AI/ClaudeChat.cpp
-    # Audio
-    src/Audio/AudioService.cpp
-    src/Audio/AudioPlaybackService.cpp
-    src/Audio/SDL2AudioCapture.cpp
-    src/Audio/SDL2AudioPlayback.cpp
-    src/Audio/WasapiCapture.cpp
-    src/Audio/WasapiPlayback.cpp
-    # Speech
-    src/Speech/SpeechService.cpp
-    src/Speech/VoskRecognizer.cpp
-    src/Speech/WhisperRecognizer.cpp
     # Net
     src/Net/UdpFeed.cpp
     src/Net/WebSocketClient.cpp
@@ -106,18 +69,37 @@ set(EIGHTY_CORE_SOURCES
     src/Server/HttpApiServer.cpp
     # Service
     src/Service/RemoteAppService.cpp
-    # Capture
-    src/Capture/StbImpl.cpp
-    src/Capture/GdiScreenCapture.cpp
-    src/Capture/DxgiScreenCapture.cpp
-    src/Capture/H264Codec.cpp
-    src/Capture/OpenH264Codec.cpp
-    src/Capture/CaptureStream.cpp
-    # Audio codecs
-    src/Audio/OpusCodec.cpp)
+)
 
 if(NOT EIGHTY_HEADLESS)
     list(APPEND EIGHTY_CORE_HEADERS
+        # Audio
+        include/Audio/AudioDevice.hpp
+        include/Audio/IAudioCapture.hpp
+        include/Audio/IAudioPlayback.hpp
+        include/Audio/AudioService.hpp
+        include/Audio/AudioPlaybackService.hpp
+        include/Audio/AudioCaptureTap.hpp
+        include/Audio/SDL2AudioCapture.hpp
+        include/Audio/SDL2AudioPlayback.hpp
+        include/Audio/WasapiCapture.hpp
+        include/Audio/WasapiPlayback.hpp
+        include/Audio/MiniAudioCapture.hpp
+        include/Audio/PortAudioCapture.hpp
+        include/Audio/OpusCodec.hpp
+        # Speech
+        include/Speech/ISpeechRecognizer.hpp
+        include/Speech/SpeechService.hpp
+        include/Speech/VoskRecognizer.hpp
+        include/Speech/WhisperRecognizer.hpp
+        # Capture
+        include/Capture/IScreenCapture.hpp
+        include/Capture/ScreenCapture.hpp
+        include/Capture/DxgiScreenCapture.hpp
+        include/Capture/H264Codec.hpp
+        include/Capture/OpenH264Codec.hpp
+        include/Capture/CaptureStream.hpp
+        # App / Graphics / UI
         include/App/PlatformWindow.hpp
         include/App/Win32PlatformWindow.hpp
         include/App/SDL2App.hpp
@@ -157,6 +139,26 @@ if(NOT EIGHTY_HEADLESS)
         external/imgui/misc/cpp/imgui_stdlib.h)
 
     list(APPEND EIGHTY_CORE_SOURCES
+        # Audio
+        src/Audio/AudioService.cpp
+        src/Audio/AudioPlaybackService.cpp
+        src/Audio/SDL2AudioCapture.cpp
+        src/Audio/SDL2AudioPlayback.cpp
+        src/Audio/WasapiCapture.cpp
+        src/Audio/WasapiPlayback.cpp
+        src/Audio/OpusCodec.cpp
+        # Speech
+        src/Speech/SpeechService.cpp
+        src/Speech/VoskRecognizer.cpp
+        src/Speech/WhisperRecognizer.cpp
+        # Capture
+        src/Capture/StbImpl.cpp
+        src/Capture/GdiScreenCapture.cpp
+        src/Capture/DxgiScreenCapture.cpp
+        src/Capture/H264Codec.cpp
+        src/Capture/OpenH264Codec.cpp
+        src/Capture/CaptureStream.cpp
+        # App / Graphics / UI
         src/App/SDL2App.cpp
         src/App/Win32PlatformWindow.cpp
         src/Graphics/Rendering.cpp
@@ -199,9 +201,9 @@ find_package(httplib CONFIG REQUIRED)
 find_package(unofficial-enet CONFIG REQUIRED)
 find_package(ixwebsocket CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(Stb REQUIRED)
 
 if(NOT EIGHTY_HEADLESS)
+    find_package(Stb REQUIRED)
     find_package(SDL2 REQUIRED)
     find_package(glm CONFIG REQUIRED)
     if(NOT ANDROID)
@@ -224,11 +226,11 @@ target_compile_definitions(EIGHTY_CORE
         EIGHTY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 target_include_directories(EIGHTY_CORE
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-    PUBLIC ${Stb_INCLUDE_DIR})
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 if(NOT EIGHTY_HEADLESS)
     target_include_directories(EIGHTY_CORE
+        PUBLIC ${Stb_INCLUDE_DIR}
         PUBLIC ${SDL2_INCLUDE_DIRS}
         PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/external/imgui
                ${CMAKE_CURRENT_SOURCE_DIR}/external/imgui/misc/cpp
@@ -236,6 +238,7 @@ if(NOT EIGHTY_HEADLESS)
         PUBLIC ${GLM_INCLUDE_DIRS})
 endif()
 
+# --- Base libraries (always needed, including headless server) ---
 target_link_libraries(EIGHTY_CORE
     PUBLIC Threads::Threads
     PUBLIC spdlog::spdlog
@@ -248,54 +251,55 @@ target_link_libraries(EIGHTY_CORE
     PUBLIC ixwebsocket::ixwebsocket
     PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 
-# DXGI Desktop Duplication + Media Foundation H.264 (Windows only)
-if(WIN32)
-    target_link_libraries(EIGHTY_CORE PUBLIC d3d11 dxgi mfplat mfuuid mf strmiids)
+# std::filesystem needs explicit linking on GCC < 9
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.0")
+    target_link_libraries(EIGHTY_CORE PUBLIC stdc++fs)
 endif()
 
-# OpenH264 video codec (optional)
-find_package(OpenH264 CONFIG QUIET)
-if(OpenH264_FOUND)
-    target_link_libraries(EIGHTY_CORE PUBLIC OpenH264::openh264)
-    target_compile_definitions(EIGHTY_CORE PUBLIC HAS_OPENH264)
-    message(STATUS "OpenH264: enabled")
-else()
-    message(STATUS "OpenH264: not found (H264 will use MF only)")
-endif()
-
-# Opus audio codec (optional)
-find_package(Opus CONFIG QUIET)
-if(Opus_FOUND)
-    target_link_libraries(EIGHTY_CORE PUBLIC Opus::opus)
-    target_compile_definitions(EIGHTY_CORE PUBLIC HAS_OPUS)
-    message(STATUS "Opus: enabled")
-else()
-    message(STATUS "Opus: not found (audio will use PCM only)")
-endif()
-
+# --- GUI/capture-only libraries (not needed for headless server) ---
 if(NOT EIGHTY_HEADLESS)
+    # DXGI Desktop Duplication + Media Foundation H.264 (Windows only)
+    if(WIN32)
+        target_link_libraries(EIGHTY_CORE PUBLIC d3d11 dxgi mfplat mfuuid mf strmiids)
+    endif()
+
+    # OpenH264 video codec (optional)
+    find_package(OpenH264 CONFIG QUIET)
+    if(OpenH264_FOUND)
+        target_link_libraries(EIGHTY_CORE PUBLIC OpenH264::openh264)
+        target_compile_definitions(EIGHTY_CORE PUBLIC HAS_OPENH264)
+        message(STATUS "OpenH264: enabled")
+    else()
+        message(STATUS "OpenH264: not found (H264 will use MF only)")
+    endif()
+
+    # Opus audio codec (optional)
+    find_package(Opus CONFIG QUIET)
+    if(Opus_FOUND)
+        target_link_libraries(EIGHTY_CORE PUBLIC Opus::opus)
+        target_compile_definitions(EIGHTY_CORE PUBLIC HAS_OPUS)
+        message(STATUS "Opus: enabled")
+    else()
+        message(STATUS "Opus: not found (audio will use PCM only)")
+    endif()
+
     target_link_libraries(EIGHTY_CORE
         PUBLIC ${SDL2_LIBRARIES}
         PUBLIC glm::glm)
     if(NOT ANDROID)
         target_link_libraries(EIGHTY_CORE PUBLIC GLEW::GLEW)
     endif()
-endif()
 
-# std::filesystem needs explicit linking on GCC < 9
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.0")
-    target_link_libraries(EIGHTY_CORE PUBLIC stdc++fs)
-endif()
-
-# Vosk speech recognition (optional)
-if(EIGHTY_HAS_VOSK)
-    set(VOSK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/vosk")
-    if(EXISTS "${VOSK_DIR}/vosk_api.h" AND EXISTS "${VOSK_DIR}/libvosk.lib")
-        target_compile_definitions(EIGHTY_CORE PUBLIC HAS_VOSK)
-        target_include_directories(EIGHTY_CORE PUBLIC "${VOSK_DIR}")
-        target_link_libraries(EIGHTY_CORE PUBLIC "${VOSK_DIR}/libvosk.lib")
-        message(STATUS "Vosk: enabled (${VOSK_DIR})")
-    else()
-        message(WARNING "EIGHTY_HAS_VOSK=ON but vosk_api.h/libvosk.lib not found in ${VOSK_DIR}")
+    # Vosk speech recognition (optional)
+    if(EIGHTY_HAS_VOSK)
+        set(VOSK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/vosk")
+        if(EXISTS "${VOSK_DIR}/vosk_api.h" AND EXISTS "${VOSK_DIR}/libvosk.lib")
+            target_compile_definitions(EIGHTY_CORE PUBLIC HAS_VOSK)
+            target_include_directories(EIGHTY_CORE PUBLIC "${VOSK_DIR}")
+            target_link_libraries(EIGHTY_CORE PUBLIC "${VOSK_DIR}/libvosk.lib")
+            message(STATUS "Vosk: enabled (${VOSK_DIR})")
+        else()
+            message(WARNING "EIGHTY_HAS_VOSK=ON but vosk_api.h/libvosk.lib not found in ${VOSK_DIR}")
+        endif()
     endif()
 endif()
