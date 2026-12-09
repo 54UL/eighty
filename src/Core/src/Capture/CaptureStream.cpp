@@ -87,6 +87,7 @@ namespace eighty
     {
         std::lock_guard<std::mutex> lock(configMutex_);
         config_ = cfg;
+        config_.targetFps = std::clamp(config_.targetFps, 1, 144);
     }
 
     void CaptureStream::SetPlaybackService(AudioPlaybackService* svc)
@@ -133,6 +134,12 @@ namespace eighty
         capturing_ = true;
         droppedFrames_ = 0;
         sentFrames_ = 0;
+        networkSentFrames_ = 0;
+        encodeSkips_ = 0;
+        decodeSkips_ = 0;
+        decodeCount_ = 0;
+        networkSendFps_ = 0.f;
+        netSendFrameCount_ = 0;
         lastAdaptTime_ = std::chrono::steady_clock::now();
 
         // Reset per-session capture state
@@ -141,6 +148,7 @@ namespace eighty
         h264Failed_ = false;
         encodePending_ = false;
         captureLastFpsTime_ = std::chrono::steady_clock::now();
+        netSendLastFpsTime_ = std::chrono::steady_clock::now();
 
         CaptureStreamConfig cfg;
         {
@@ -227,6 +235,7 @@ namespace eighty
             std::lock_guard<std::mutex> lock(configMutex_);
             cfg = config_;
         }
+        cfg.targetFps = std::clamp(cfg.targetFps, 1, 144);
 
         if (!cfg.screenEnabled)
         {
@@ -334,6 +343,11 @@ namespace eighty
                                      c = cfg, s = seq, t = timestamp]() mutable {
                 EncodeAndSend(std::move(pixels), w, h, c, s, t);
             });
+        }
+        else if (needsNetwork && threadRegistry_)
+        {
+            // encodePending_ was true — encode still running, frame skipped
+            encodeSkips_++;
         }
         else if (needsNetwork && !threadRegistry_)
         {
@@ -449,8 +463,19 @@ namespace eighty
 
         if (!encoded)
         {
+            // JPEG adaptive quality: if frame exceeds 1MB, re-encode at lower quality.
+            // Prevents massive packets that overwhelm unreliable UDP delivery.
+            constexpr size_t kMaxJpegBytes = 1024 * 1024;  // 1MB max per frame
             int quality = std::clamp(cfg.jpegQuality, 1, 100);
             auto jpegData = jpeg::Encode(encodePixels, w, h, quality);
+
+            // Auto-reduce quality if frame is too large for reliable UDP delivery
+            while (jpegData.size() > kMaxJpegBytes && quality > 30)
+            {
+                quality = std::max(30, quality - 15);
+                jpegData = jpeg::Encode(encodePixels, w, h, quality);
+            }
+
             if (jpegData.empty())
             {
                 encodePending_ = false;
@@ -460,6 +485,8 @@ namespace eighty
             netFrame.flags = 0;
             netFrame.data  = std::move(jpegData);
         }
+
+        lastSentCodec_ = netFrame.codec;
 
         if (!netFrame.data.empty())
         {
@@ -484,6 +511,18 @@ namespace eighty
                 server_->QueueStreamPacket(buf.data(), buf.size());
             if (hostClient_)
                 hostClient_->SendStreamPacket(std::move(buf));
+
+            // Diagnostic: track actual network sends
+            networkSentFrames_++;
+            netSendFrameCount_++;
+            auto now = std::chrono::steady_clock::now();
+            float elapsed = std::chrono::duration<float>(now - netSendLastFpsTime_).count();
+            if (elapsed >= 1.0f)
+            {
+                networkSendFps_ = static_cast<float>(netSendFrameCount_) / elapsed;
+                netSendFrameCount_ = 0;
+                netSendLastFpsTime_ = now;
+            }
         }
 
         encodePending_ = false;
@@ -656,7 +695,10 @@ namespace eighty
         frameSeq_ = 0;
         decodedSeq_ = 0;
         droppedFrames_ = 0;
+        decodeSkips_ = 0;
+        decodeCount_ = 0;
         decoding_ = false;
+        lastAudioChunkMs_ = 0;
         h264Decoder_.reset();
         decoderInitW_ = decoderInitH_ = 0;
 
@@ -789,6 +831,15 @@ namespace eighty
         return latestAudio_;
     }
 
+    float CaptureStream::GetTimeSinceLastAudio() const
+    {
+        int64_t last = lastAudioChunkMs_.load();
+        if (last == 0) return -1.f;
+        auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        return static_cast<float>(nowMs - last) / 1000.f;
+    }
+
     // ------------------------------------------------------------------
     // Async decode via ThreadRegistry
     // ------------------------------------------------------------------
@@ -800,7 +851,10 @@ namespace eighty
 
         // Only one decode at a time
         if (decoding_.exchange(true))
+        {
+            decodeSkips_++;
             return;
+        }
 
         CompressedFrame frameCopy;
         {
@@ -854,6 +908,7 @@ namespace eighty
                 rawHeight_ = fh;
             }
 
+            decodeCount_++;
             decodedSeq_ = frame.seq;  // signal UI that decoded data is ready
             decoding_ = false;
 
@@ -966,6 +1021,9 @@ namespace eighty
 
         if (len < kHeaderSize + dataLen) return;
 
+        lastReceivedCodec_ = frame.codec;
+        lastFrameBytes_ = static_cast<int>(dataLen);
+
         // Drop old frames — but detect sender restart (seq jumps back to near 0)
         bool seqReset = false;
         {
@@ -1009,6 +1067,9 @@ namespace eighty
         constexpr size_t kHeaderSize = 1 + 4 + 8 + 2 + 1 + 1 + 4;
         if (len < kHeaderSize) return;
 
+        lastAudioChunkMs_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+
         AudioChunk chunk;
         const uint8_t* ptr = data + 1;
         memcpy(&chunk.seq, ptr, 4);        ptr += 4;
@@ -1020,6 +1081,9 @@ namespace eighty
         memcpy(&dataLen, ptr, 4);          ptr += 4;
 
         if (len < kHeaderSize + dataLen) return;
+
+        lastReceivedAudioCodec_ = audioCodec;
+        lastAudioChunkBytes_ = static_cast<int>(dataLen);
 
         if (audioCodec == AudioCodec::Opus)
         {

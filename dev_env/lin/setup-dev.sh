@@ -38,7 +38,8 @@ fi
 
 echo ""
 echo "Setup complete. Next steps:"
-echo "  1. cp dev_env/setup_env.sh .env.sh && edit .env.sh with your API keys"
+echo "  1. cp dev_env/lin/setup_env.sh .env.sh && edit .env.sh with your API keys"
 echo "  2. source .env.sh"
-echo "  3. ./dev_env/build.sh            # build GUI"
-echo "  4. ./dev_env/build.sh --server   # build headless server"
+echo "  3. ./dev_env/lin/build.sh              # build GUI"
+echo "  4. ./dev_env/lin/build.sh --server     # build headless server"
+echo "  5. ./dev_env/lin/build-server.sh       # shorthand for --server"

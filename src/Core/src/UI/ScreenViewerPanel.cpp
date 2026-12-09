@@ -10,8 +10,9 @@
 namespace eighty
 {
 
-    ScreenViewerPanel::ScreenViewerPanel(UIContext& ctx, CaptureStream& stream, AudioPlaybackService* playback)
-        : ctx_(ctx), stream_(stream), playback_(playback)
+    ScreenViewerPanel::ScreenViewerPanel(UIContext& ctx, CaptureStream& stream,
+                                         AudioPlaybackService* playback, AudioService* audioCapture)
+        : ctx_(ctx), stream_(stream), playback_(playback), audioCapture_(audioCapture)
     {}
 
     ScreenViewerPanel::~ScreenViewerPanel()
@@ -71,8 +72,16 @@ namespace eighty
     {
         if (sharing_) return;
 
+        // Sync audio toggle with current config
+        audioStreamEnabled_ = stream_.GetConfig().audioEnabled;
+
         ApplyConfig();
-        stream_.StartCapture(nullptr, nullptr, feedClient);
+
+        // Start audio capture if enabled and service available (must be capturing for AudioOnce to read)
+        if (audioStreamEnabled_ && audioCapture_ && !audioCapture_->IsCapturing())
+            audioCapture_->StartCapture();
+
+        stream_.StartCapture(nullptr, audioStreamEnabled_ ? audioCapture_ : nullptr, feedClient);
         sharing_ = true;
 
         spdlog::info("[ScreenViewer] Started sharing (network={})", feedClient != nullptr);
@@ -160,6 +169,15 @@ namespace eighty
             if (justConnected && !receiving_)
                 StartReceiving(GetRemoteFeedClient());
         }
+
+        // Auto-stop playback when audio stream stops (receiver adapts quickly)
+        if (receiving_ && playback_ && playback_->IsPlaying())
+        {
+            CaptureStream& display = DisplayStream();
+            float sinceAudio = display.GetTimeSinceLastAudio();
+            if (sinceAudio > 0.5f)  // 500ms without audio → stop playback
+                playback_->StopPlayback();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -243,6 +261,32 @@ namespace eighty
                     if (ImGui::SmallButton("Stop Sharing"))
                         StopSharing();
                 }
+            }
+
+            // Audio streaming toggle (host side)
+            if (sharing_ && CanShare())
+            {
+                ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
+                if (ImGui::SmallButton(audioStreamEnabled_ ? "Audio On" : "Audio Off"))
+                {
+                    audioStreamEnabled_ = !audioStreamEnabled_;
+
+                    // Restart capture with/without audio to start/stop the audio worker
+                    FeedClient* fc = connected ? GetRemoteFeedClient() : nullptr;
+                    stream_.StopCapture();
+
+                    auto cfg = stream_.GetConfig();
+                    cfg.audioEnabled = audioStreamEnabled_;
+                    stream_.SetConfig(cfg);
+
+                    if (audioStreamEnabled_ && audioCapture_ && !audioCapture_->IsCapturing())
+                        audioCapture_->StartCapture();
+
+                    stream_.StartCapture(nullptr, audioStreamEnabled_ ? audioCapture_ : nullptr, fc);
+                    spdlog::info("[ScreenViewer] Audio streaming {}", audioStreamEnabled_ ? "enabled" : "disabled");
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Toggle audio streaming with screen share");
             }
 
             ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
@@ -661,22 +705,41 @@ namespace eighty
 
         // FPS: use capture fps when sharing, receive fps when receiving
         if (sharing_)
-            ImGui::TextDisabled("%.1f fps", display.GetCaptureFps());
+        {
+            ImGui::TextDisabled("Cap %.1f fps", display.GetCaptureFps());
+            ImGui::SameLine(0, 8);
+            ImGui::TextDisabled("Net %.1f fps", display.GetNetworkSendFps());
+        }
         else
+        {
             ImGui::TextDisabled("%.1f fps", recvFps_);
+        }
 
         ImGui::SameLine(0, 12);
         ImGui::TextDisabled("%dx%d", texWidth_, texHeight_);
 
         if (sharing_)
         {
+            int encSkips = display.GetEncodeSkips();
             ImGui::SameLine(0, 12);
-            ImGui::TextDisabled("%d sent", display.GetSentFrames());
+            ImGui::TextDisabled("%d sent (%d net)", display.GetSentFrames(), display.GetNetworkSentFrames());
+            if (encSkips > 0)
+            {
+                ImGui::SameLine(0, 8);
+                ImGui::TextColored(ImVec4(0.9f, 0.7f, 0.2f, 1.f), "%d enc-skip", encSkips);
+            }
         }
         else
         {
+            int decSkips = display.GetDecodeSkips();
+            int decoded  = display.GetDecodeCount();
             ImGui::SameLine(0, 12);
-            ImGui::TextDisabled("seq %u", display.GetFrameSeq());
+            ImGui::TextDisabled("seq %u (%d decoded)", display.GetFrameSeq(), decoded);
+            if (decSkips > 0)
+            {
+                ImGui::SameLine(0, 8);
+                ImGui::TextColored(ImVec4(0.9f, 0.7f, 0.2f, 1.f), "%d dec-skip", decSkips);
+            }
         }
 
         if (dropped > 0)
@@ -688,7 +751,8 @@ namespace eighty
         ImGui::SameLine(0, 12);
         if (sharing_ && receiving_)
         {
-            ImGui::TextDisabled("2-Way [%s]", stream_.GetBackendName().c_str());
+            const char* sentCodec = stream_.GetLastSentCodec() == VideoCodec::H264 ? "H264" : "JPEG";
+            ImGui::TextDisabled("2-Way [%s %s]", stream_.GetBackendName().c_str(), sentCodec);
             int bitrate = stream_.GetAdaptiveBitrate();
             if (bitrate > 0 && IsRemoteConnected())
             {
@@ -698,7 +762,8 @@ namespace eighty
         }
         else if (sharing_)
         {
-            ImGui::TextDisabled("Sharing [%s]", stream_.GetBackendName().c_str());
+            const char* sentCodec = stream_.GetLastSentCodec() == VideoCodec::H264 ? "H264" : "JPEG";
+            ImGui::TextDisabled("Sharing [%s %s]", stream_.GetBackendName().c_str(), sentCodec);
             int bitrate = stream_.GetAdaptiveBitrate();
             if (bitrate > 0 && IsRemoteConnected())
             {
@@ -708,7 +773,10 @@ namespace eighty
         }
         else if (receiving_)
         {
-            ImGui::TextDisabled("Receiving");
+            // Show received codec + frame size so host codec changes are visible
+            const char* codecName = display.GetLastReceivedCodec() == VideoCodec::H264 ? "H264" : "JPEG";
+            int frameKB = display.GetLastFrameBytes() / 1024;
+            ImGui::TextDisabled("Receiving [%s %dKB]", codecName, frameKB);
             if (IsRemoteConnected() && ctx_.remoteService)
             {
                 float latency = ctx_.remoteService->GetLatencyMs();
@@ -723,6 +791,28 @@ namespace eighty
         {
             ImGui::TextDisabled("Idle");
         }
+
+        // Audio stats
+        if (sharing_ && audioStreamEnabled_)
+        {
+            uint32_t aseq = display.GetAudioSeq();
+            auto acfg = stream_.GetConfig();
+            const char* acodec = acfg.audioCodec == AudioCodec::Opus ? "Opus" : "PCM";
+            ImGui::SameLine(0, 12);
+            ImGui::TextDisabled("Audio: %s seq %u", acodec, aseq);
+        }
+        else if (receiving_)
+        {
+            uint32_t aseq = display.GetAudioSeq();
+            if (aseq > 0)
+            {
+                const char* acodec = display.GetLastReceivedAudioCodec() == AudioCodec::Opus ? "Opus" : "PCM";
+                int abytes = display.GetLastAudioChunkBytes();
+                ImGui::SameLine(0, 12);
+                ImGui::TextDisabled("Audio: %s %dB seq %u", acodec, abytes, aseq);
+            }
+        }
+
         ImGui::PopStyleVar();
     }
 

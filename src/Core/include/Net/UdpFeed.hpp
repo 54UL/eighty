@@ -223,6 +223,22 @@ namespace eighty
         mutable std::mutex                     chatLogMutex_;
         std::vector<ChatLogEntry>              chatLog_;
         uint32_t                               chatLogSeq_ = 0;
+
+        // Traffic stats (logged every 10s)
+        struct TrafficStats
+        {
+            uint64_t rxPackets = 0;
+            uint64_t rxBytes   = 0;
+            uint64_t txPackets = 0;
+            uint64_t txBytes   = 0;
+            uint64_t streamFramesRelayed = 0;
+            uint64_t streamBytesRelayed  = 0;
+            uint64_t audioChunksRelayed  = 0;
+            uint64_t audioBytesRelayed   = 0;
+        };
+        TrafficStats stats_;
+        std::chrono::steady_clock::time_point statsLastLog_;
+        void LogTrafficStats();
     };
 
 

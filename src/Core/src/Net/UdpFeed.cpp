@@ -113,6 +113,10 @@ namespace eighty
                 ENetPacket* pkt = enet_packet_create(
                     pktData.data(), pktData.size(), ENET_PACKET_FLAG_UNSEQUENCED);
                 enet_host_broadcast(host_, CHAN_STREAM, pkt);
+                stats_.txPackets++;
+                stats_.txBytes += pktData.size();
+                stats_.streamFramesRelayed++;
+                stats_.streamBytesRelayed += pktData.size();
             }
         }
 
@@ -132,19 +136,65 @@ namespace eighty
                 {
                     std::lock_guard<std::mutex> lock(peersMutex_);
                     if (hostClient_)
+                    {
                         enet_peer_send(hostClient_, CHAN_RELIABLE, pkt);
+                        stats_.txPackets++;
+                        stats_.txBytes += qp.data.size();
+                    }
                     else
                         enet_packet_destroy(pkt);
                 }
                 else
                 {
                     enet_host_broadcast(host_, CHAN_RELIABLE, pkt);
+                    stats_.txPackets++;
+                    stats_.txBytes += qp.data.size();
                 }
             }
         }
 
         // Flush any packets queued by relay handlers during this poll cycle
         enet_host_flush(host_);
+
+        // Periodic traffic stats
+        LogTrafficStats();
+    }
+
+    void FeedServer::LogTrafficStats()
+    {
+        auto now = std::chrono::steady_clock::now();
+        if (statsLastLog_.time_since_epoch().count() == 0)
+        {
+            statsLastLog_ = now;
+            return;
+        }
+        float elapsed = std::chrono::duration<float>(now - statsLastLog_).count();
+        if (elapsed < 10.f) return;
+        statsLastLog_ = now;
+
+        int clients = 0;
+        {
+            std::lock_guard<std::mutex> lock(peersMutex_);
+            clients = static_cast<int>(peers_.size());
+        }
+
+        auto& s = stats_;
+
+        if (clients == 0)
+        {
+            s = TrafficStats{};
+            return;
+        }
+        float rxKBs = (s.rxBytes / 1024.f) / elapsed;
+        float txKBs = (s.txBytes / 1024.f) / elapsed;
+        float streamKBs = (s.streamBytesRelayed / 1024.f) / elapsed;
+        float audioKBs = (s.audioBytesRelayed / 1024.f) / elapsed;
+
+        spdlog::info("[FeedServer] 10s stats: {} clients | rx: {} pkts {:.1f} KB/s | tx: {} pkts {:.1f} KB/s | video: {} frames {:.1f} KB/s | audio: {} chunks {:.1f} KB/s",
+                     clients, s.rxPackets, rxKBs, s.txPackets, txKBs,
+                     s.streamFramesRelayed, streamKBs, s.audioChunksRelayed, audioKBs);
+
+        s = TrafficStats{};  // reset for next interval
     }
 
     void FeedServer::HandleConnect(ENetPeer* peer)
@@ -294,6 +344,9 @@ namespace eighty
     {
         if (packet->dataLength < 1) return;
 
+        stats_.rxPackets++;
+        stats_.rxBytes += packet->dataLength;
+
         auto msgType = static_cast<NetMsgType>(packet->data[0]);
 
         switch (msgType)
@@ -303,6 +356,8 @@ namespace eighty
             ENetPacket* reply = enet_packet_create(
                 packet->data, packet->dataLength, ENET_PACKET_FLAG_RELIABLE);
             enet_peer_send(peer, CHAN_RELIABLE, reply);
+            stats_.txPackets++;
+            stats_.txBytes += packet->dataLength;
 
             // Update RTT for this peer
             if (packet->dataLength >= sizeof(NetHeartbeatPacket))
@@ -353,6 +408,8 @@ namespace eighty
                 ENetPacket* fwd = enet_packet_create(
                     pktCopy.data(), pktCopy.size(), ENET_PACKET_FLAG_RELIABLE);
                 enet_peer_send(t, CHAN_RELIABLE, fwd);
+                stats_.txPackets++;
+                stats_.txBytes += pktCopy.size();
             }
             break;
         }
@@ -386,6 +443,21 @@ namespace eighty
                 ENetPacket* fwd = enet_packet_create(
                     packet->data, packet->dataLength, ENET_PACKET_FLAG_UNSEQUENCED);
                 enet_peer_send(t, CHAN_STREAM, fwd);
+                stats_.txPackets++;
+                stats_.txBytes += packet->dataLength;
+            }
+            if (!targets.empty())
+            {
+                if (msgType == NetMsgType::AudioChunk)
+                {
+                    stats_.audioChunksRelayed++;
+                    stats_.audioBytesRelayed += packet->dataLength;
+                }
+                else
+                {
+                    stats_.streamFramesRelayed++;
+                    stats_.streamBytesRelayed += packet->dataLength;
+                }
             }
             break;
         }

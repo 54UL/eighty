@@ -243,7 +243,7 @@ namespace eighty
         chatPanel_           = std::make_unique<ChatPanel>(ctx_, engine_->threadRegistry_, chatHistory_);
         chatHistoryPanel_    = std::make_unique<ChatHistoryPanel>(chatHistory_);
         keybindingPanel_     = std::make_unique<KeybindingPanel>(config_);
-        screenViewerPanel_   = std::make_unique<ScreenViewerPanel>(ctx_, *captureStream_, playbackService_.get());
+        screenViewerPanel_   = std::make_unique<ScreenViewerPanel>(ctx_, *captureStream_, playbackService_.get(), audioService_.get());
 
         statsPanel_ = std::make_unique<StatsPanel>(ctx_);
         statsPanel_->SetCaptureStream(captureStream_.get());

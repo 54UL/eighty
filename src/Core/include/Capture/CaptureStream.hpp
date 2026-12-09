@@ -90,6 +90,21 @@ namespace eighty
         int GetDroppedFrames() const { return droppedFrames_.load(); }
         int GetSentFrames() const { return sentFrames_.load(); }
         int GetAdaptiveBitrate() const { return adaptiveBitrate_.load(); }
+        VideoCodec GetLastReceivedCodec() const { return lastReceivedCodec_.load(); }
+        VideoCodec GetLastSentCodec() const { return lastSentCodec_.load(); }
+        int GetLastFrameBytes() const { return lastFrameBytes_.load(); }
+        // Seconds since last audio chunk received (receiver side). Returns -1 if none received.
+        float GetTimeSinceLastAudio() const;
+        uint32_t GetAudioSeq() const { return audioSeq_.load(); }
+        AudioCodec GetLastReceivedAudioCodec() const { return lastReceivedAudioCodec_.load(); }
+        int GetLastAudioChunkBytes() const { return lastAudioChunkBytes_.load(); }
+
+        // --- Diagnostic counters ---
+        int GetNetworkSentFrames() const { return networkSentFrames_.load(); }
+        int GetEncodeSkips() const { return encodeSkips_.load(); }
+        int GetDecodeSkips() const { return decodeSkips_.load(); }
+        int GetDecodeCount() const { return decodeCount_.load(); }
+        float GetNetworkSendFps() const { return networkSendFps_.load(); }
 
         int GetScreenWidth() const;
         int GetScreenHeight() const;
@@ -175,6 +190,21 @@ namespace eighty
         std::atomic<float>  captureFps_{0.f};
         std::atomic<int>    droppedFrames_{0};
         std::atomic<int>    sentFrames_{0};
+
+        // Diagnostic: actual network activity
+        std::atomic<int>    networkSentFrames_{0};   // frames actually encoded+sent
+        std::atomic<int>    encodeSkips_{0};          // frames skipped (encodePending)
+        std::atomic<int>    decodeSkips_{0};          // frames skipped (decoding busy)
+        std::atomic<int>    decodeCount_{0};           // frames actually decoded
+        std::atomic<float>  networkSendFps_{0.f};
+        int                 netSendFrameCount_ = 0;
+        std::chrono::steady_clock::time_point netSendLastFpsTime_;
+        std::atomic<VideoCodec> lastReceivedCodec_{VideoCodec::JPEG};
+        std::atomic<VideoCodec> lastSentCodec_{VideoCodec::JPEG};
+        std::atomic<int>    lastFrameBytes_{0};
+        std::atomic<int64_t> lastAudioChunkMs_{0};  // ms since epoch of last received audio chunk
+        std::atomic<AudioCodec> lastReceivedAudioCodec_{AudioCodec::PCM};
+        std::atomic<int>    lastAudioChunkBytes_{0};
 
         // Capture backend
         std::unique_ptr<IScreenCapture> capture_;

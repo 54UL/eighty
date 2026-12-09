@@ -1,32 +1,34 @@
 #!/bin/bash
 # Usage:
-#   ./dev_env/build.sh              # Build GUI (default)
-#   ./dev_env/build.sh --server     # Build headless server
-#   ./dev_env/build.sh --tests      # Build tests
-#   ./dev_env/build.sh --all        # Build everything
-#   ./dev_env/build.sh --clean      # Clean + reconfigure
-#   ./dev_env/build.sh --release    # Release mode (default: Debug)
+#   ./dev_env/lin/build.sh              # Build GUI (default)
+#   ./dev_env/lin/build.sh --server     # Build headless server
+#   ./dev_env/lin/build.sh --tests      # Build tests
+#   ./dev_env/lin/build.sh --all        # Build everything
+#   ./dev_env/lin/build.sh --clean      # Clean + reconfigure
+#   ./dev_env/lin/build.sh --release    # Release mode (default: Debug)
 #
-# Flags can be combined: ./dev_env/build.sh --server --release --clean
+# Flags can be combined: ./dev_env/lin/build.sh --server --release --clean
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SRC_DIR="$PROJECT_ROOT/src"
 
 BUILD_TYPE="Debug"
 TARGET="Entry"
 HEADLESS="OFF"
 CLEAN=false
+CONFIGURE_ONLY=false
 NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --server)  TARGET="EIGHTY_SERVER"; HEADLESS="ON" ;;
-        --tests)   TARGET="EIGHTY_TESTS" ;;
-        --all)     TARGET="all" ;;
-        --clean)   CLEAN=true ;;
-        --release) BUILD_TYPE="Release" ;;
+        --server)         TARGET="EIGHTY_SERVER"; HEADLESS="ON" ;;
+        --tests)          TARGET="EIGHTY_TESTS" ;;
+        --all)            TARGET="all" ;;
+        --clean)          CLEAN=true ;;
+        --release)        BUILD_TYPE="Release" ;;
+        --configure-only) CONFIGURE_ONLY=true ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
     shift
@@ -44,7 +46,7 @@ if $CLEAN && [ -d "$BUILD_DIR" ]; then
     rm -rf "$BUILD_DIR"
 fi
 
-if [ ! -d "$BUILD_DIR" ]; then
+if [ ! -d "$BUILD_DIR" ] || $CLEAN; then
     echo "[build] Configuring ($BUILD_TYPE, HEADLESS=$HEADLESS) ..."
     mkdir -p "$BUILD_DIR"
 
@@ -56,8 +58,13 @@ if [ ! -d "$BUILD_DIR" ]; then
     cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
         -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
         -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
-        $OVERLAY_ARG \
+        ${OVERLAY_ARG:+$OVERLAY_ARG} \
         -DEIGHTY_HEADLESS="$HEADLESS"
+fi
+
+if $CONFIGURE_ONLY; then
+    echo "[build] Configure done (--configure-only). Build dir: $BUILD_DIR"
+    exit 0
 fi
 
 echo "[build] Building target=$TARGET jobs=$NPROC ..."
