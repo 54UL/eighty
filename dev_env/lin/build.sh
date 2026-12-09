@@ -21,6 +21,16 @@ CLEAN=false
 CONFIGURE_ONLY=false
 NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
+# Pick a CMake generator: prefer Ninja if available, else Unix Makefiles
+if command -v ninja &>/dev/null; then
+    CMAKE_GENERATOR="Ninja"
+elif command -v make &>/dev/null; then
+    CMAKE_GENERATOR="Unix Makefiles"
+else
+    echo "ERROR: Neither ninja nor make found. Install build-essential or ninja-build."
+    exit 1
+fi
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --server)         TARGET="EIGHTY_SERVER"; HEADLESS="ON" ;;
@@ -36,6 +46,12 @@ done
 
 BUILD_DIR="$SRC_DIR/build"
 
+# Ensure a C++ compiler is available
+if ! command -v g++ &>/dev/null && ! command -v clang++ &>/dev/null; then
+    echo "ERROR: No C++ compiler found (g++ or clang++). Install build-essential."
+    exit 1
+fi
+
 if [ -z "${VCPKG_ROOT:-}" ]; then
     echo "ERROR: VCPKG_ROOT is not set. Run setup-dev.sh or set it manually."
     exit 1
@@ -47,7 +63,7 @@ if $CLEAN && [ -d "$BUILD_DIR" ]; then
 fi
 
 if [ ! -d "$BUILD_DIR" ] || $CLEAN; then
-    echo "[build] Configuring ($BUILD_TYPE, HEADLESS=$HEADLESS) ..."
+    echo "[build] Configuring ($BUILD_TYPE, HEADLESS=$HEADLESS, generator=$CMAKE_GENERATOR) ..."
     mkdir -p "$BUILD_DIR"
 
     OVERLAY_ARG=""
@@ -56,6 +72,7 @@ if [ ! -d "$BUILD_DIR" ] || $CLEAN; then
     fi
 
     cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
+        -G "$CMAKE_GENERATOR" \
         -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
         -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
         ${OVERLAY_ARG:+$OVERLAY_ARG} \

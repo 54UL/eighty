@@ -2,21 +2,31 @@
 # One-time dev environment setup: checks prerequisites and bootstraps vcpkg.
 set -euo pipefail
 
+# --- Check required tools ---
 MISSING=()
-for cmd in cmake git pkg-config; do
+for cmd in cmake git pkg-config make; do
     if ! command -v "$cmd" &>/dev/null; then
         MISSING+=("$cmd")
     fi
 done
 
+# Need at least one C/C++ compiler
+if ! command -v g++ &>/dev/null && ! command -v clang++ &>/dev/null; then
+    MISSING+=("g++")
+fi
+
 if [ ${#MISSING[@]} -gt 0 ]; then
     echo "Missing prerequisites: ${MISSING[*]}"
     echo "Install them with your package manager, e.g.:"
-    echo "  Ubuntu/Debian: sudo apt install ${MISSING[*]}"
-    echo "  macOS:         brew install ${MISSING[*]}"
+    echo "  Ubuntu/Debian: sudo apt install build-essential cmake git pkg-config"
+    echo "  macOS:         xcode-select --install && brew install cmake pkg-config"
     exit 1
 fi
 
+echo "Compiler: $(g++ --version 2>/dev/null | head -1 || clang++ --version 2>/dev/null | head -1)"
+echo "CMake:    $(cmake --version | head -1)"
+
+# --- Bootstrap vcpkg ---
 if [ -z "${VCPKG_ROOT:-}" ]; then
     DEFAULT_VCPKG="$HOME/.vcpkg"
     echo "VCPKG_ROOT is not set. Cloning vcpkg to $DEFAULT_VCPKG ..."
