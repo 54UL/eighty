@@ -19,6 +19,18 @@ endif()
 find_package(spdlog CONFIG REQUIRED)
 add_executable(Entry ${ENTRY_HEADERS} ${ENTRY_SOURCES})
 
+# Suppress console window in Release builds (GUI subsystem).
+# Debug/RelWithDebInfo keep the console for spdlog output.
+if(WIN32)
+    set_target_properties(Entry PROPERTIES
+        WIN32_EXECUTABLE $<IF:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,TRUE,FALSE>
+    )
+    # Keep using main() as entry point even under /SUBSYSTEM:WINDOWS
+    target_link_options(Entry PRIVATE
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:/ENTRY:mainCRTStartup>
+    )
+endif()
+
 target_include_directories(Entry
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 

@@ -21,6 +21,7 @@ namespace eighty
         ~ScreenViewerPanel();
 
         void Draw(bool* open);
+        bool IsSharing() const { return sharing_; }
 
     private:
         void DrawToolbar();

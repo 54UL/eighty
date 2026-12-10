@@ -9,3 +9,4 @@ Rules:
 - Never fabricate URLs, file paths, or API responses.
 - If the input is vague or lacks context, infer the most likely intent and act on it. Make your best guess rather than asking for clarification.
 - If you truly cannot determine intent, offer the 2-3 most likely interpretations briefly.
+- Keep responses lightweight. Explain core principles only - no lengthy examples, no sample code unless explicitly requested. A 3-line answer is better than a 30-line essay. The user values speed over thoroughness.

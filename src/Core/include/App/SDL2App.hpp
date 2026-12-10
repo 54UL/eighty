@@ -50,6 +50,8 @@ namespace eighty
         bool       hasFocus_           = true;
         bool       keyboardCapture_    = false;
         float      wallFrameMs_        = 0.f;   // smoothed wall-clock frame time
+        float      hookScrollDelta_    = 0.f;
+        float      clearColor_[4]      = {0.1f, 0.1f, 0.1f, 1.0f};
 
         // Platform-specific window features (tray, hooks, hotkeys, etc.)
         std::unique_ptr<PlatformWindow> platform_;
@@ -93,7 +95,10 @@ namespace eighty
         void SetKeyboardCapture(bool enabled) override;
         bool GetKeyboardCapture() const override;
 
-        void SetAppConfig(AppConfig* config) { appConfig_ = config; }
+        void SetAppConfig(AppConfig* config);
+        void RegisterAllHotkeys();
+        float ConsumeHookScrollDelta() override;
+        void SetClearColor(float r, float g, float b, float a) { clearColor_[0]=r; clearColor_[1]=g; clearColor_[2]=b; clearColor_[3]=a; }
         PlatformWindow& GetPlatform() { return *platform_; }
 
         SDL_Window* GetMainWindow();

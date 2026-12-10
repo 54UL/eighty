@@ -31,6 +31,8 @@
 
 namespace eighty
 {
+    enum class ViewMode { Normal, ChatOnly, Hidden };
+
     class UI : public ExecutionPipeline
     {
     public:
@@ -119,6 +121,15 @@ namespace eighty
         int selectedAudioDevice_    = -1;
         int selectedPlaybackDevice_ = -1;
         float smoothedPlaybackLevel_ = 0.f;
+
+        // View mode: Normal / ChatOnly / Hidden (Ctrl+Shift to cycle)
+        ViewMode viewMode_          = ViewMode::Normal;
+        bool     ctrlShiftWasDown_  = false;
+        void     ApplyViewMode(ViewMode mode);
+        void     DrawOverlayStatus(ImGuiViewport* vp);
+        // Saved window geometry for restoring Normal mode
+        int savedWinX_ = 0, savedWinY_ = 0, savedWinW_ = 0, savedWinH_ = 0;
+        bool savedGeometry_ = false;
 
     };
 

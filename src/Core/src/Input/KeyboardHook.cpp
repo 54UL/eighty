@@ -6,9 +6,11 @@ namespace eighty
 {
 
 HHOOK KeyboardHook::s_hook_ = nullptr;
+HHOOK KeyboardHook::s_mouseHook_ = nullptr;
 std::mutex KeyboardHook::s_mutex_;
 std::vector<HookKeyEvent> KeyboardHook::s_events_;
 bool KeyboardHook::s_toggleRequested_ = false;
+float KeyboardHook::s_wheelDeltaY_ = 0.f;
 
 void KeyboardHook::Install()
 {
@@ -17,23 +19,33 @@ void KeyboardHook::Install()
     {
         std::lock_guard<std::mutex> lk(s_mutex_);
         s_events_.clear();
+        s_wheelDeltaY_ = 0.f;
     }
+
+    // Install on the calling thread (main thread).
+    // SDL's message pump (SDL_PollEvent -> PeekMessage) keeps the hooks alive.
     s_hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelProc, nullptr, 0);
     if (s_hook_)
-        spdlog::info("[KeyboardHook] Installed");
+        spdlog::info("[KeyboardHook] Keyboard hook installed (main thread)");
     else
-        spdlog::error("[KeyboardHook] Failed to install (err={})", GetLastError());
+        spdlog::error("[KeyboardHook] Failed to install keyboard hook (err={})", GetLastError());
+
+    s_mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseLowLevelProc, nullptr, 0);
+    if (s_mouseHook_)
+        spdlog::info("[KeyboardHook] Mouse wheel hook installed (main thread)");
+    else
+        spdlog::error("[KeyboardHook] Failed to install mouse hook (err={})", GetLastError());
 }
 
 void KeyboardHook::Remove()
 {
-    if (!s_hook_) return;
-    UnhookWindowsHookEx(s_hook_);
-    s_hook_ = nullptr;
+    if (s_mouseHook_) { UnhookWindowsHookEx(s_mouseHook_); s_mouseHook_ = nullptr; }
+    if (s_hook_)      { UnhookWindowsHookEx(s_hook_);      s_hook_ = nullptr; }
     s_toggleRequested_ = false;
     {
         std::lock_guard<std::mutex> lk(s_mutex_);
         s_events_.clear();
+        s_wheelDeltaY_ = 0.f;
     }
     spdlog::info("[KeyboardHook] Removed");
 }
@@ -50,6 +62,29 @@ bool KeyboardHook::WasToggleRequested()
     bool v = s_toggleRequested_;
     s_toggleRequested_ = false;
     return v;
+}
+
+void KeyboardHook::DrainMouseWheel(float& deltaY)
+{
+    std::lock_guard<std::mutex> lk(s_mutex_);
+    deltaY = s_wheelDeltaY_;
+    s_wheelDeltaY_ = 0.f;
+}
+
+LRESULT CALLBACK KeyboardHook::MouseLowLevelProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION && wParam == WM_MOUSEWHEEL)
+    {
+        auto* ms = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
+        short delta = GET_WHEEL_DELTA_WPARAM(ms->mouseData);
+        float scroll = static_cast<float>(delta) / WHEEL_DELTA;
+        {
+            std::lock_guard<std::mutex> lk(s_mutex_);
+            s_wheelDeltaY_ += scroll;
+        }
+    }
+    // Pass through — don't swallow, let other apps receive the scroll too
+    return CallNextHookEx(s_mouseHook_, nCode, wParam, lParam);
 }
 
 LRESULT CALLBACK KeyboardHook::LowLevelProc(int nCode, WPARAM wParam, LPARAM lParam)
@@ -87,6 +122,10 @@ LRESULT CALLBACK KeyboardHook::LowLevelProc(int nCode, WPARAM wParam, LPARAM lPa
         s_toggleRequested_ = true;
         return 1; // swallow
     }
+
+    // Pass through F-keys (except F3 handled above) so global hotkeys keep working
+    if (vk >= VK_F1 && vk <= VK_F12)
+        return CallNextHookEx(s_hook_, nCode, wParam, lParam);
 
     // Build the event
     HookKeyEvent ev;

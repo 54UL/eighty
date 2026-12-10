@@ -56,10 +56,21 @@ namespace eighty
                 ::SetWindowPos(childHwnd, HWND_TOPMOST, 0, 0, 0, 0,
                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-            // Inherit exclude-from-capture
+            // Inherit exclude-from-capture affinity and tool-window style.
+            // Without this, child viewports (popups, tooltips) appear as separate
+            // windows in browser/Discord/Teams screen sharing pickers.
             DWORD affinity = 0;
             if (::GetWindowDisplayAffinity(parentHwnd, &affinity) && affinity != WDA_NONE)
                 ::SetWindowDisplayAffinity(childHwnd, affinity);
+
+            LONG parentEx = ::GetWindowLong(parentHwnd, GWL_EXSTYLE);
+            if (parentEx & WS_EX_TOOLWINDOW)
+            {
+                LONG childEx = ::GetWindowLong(childHwnd, GWL_EXSTYLE);
+                childEx |= WS_EX_TOOLWINDOW;
+                childEx &= ~WS_EX_APPWINDOW;
+                ::SetWindowLong(childHwnd, GWL_EXSTYLE, childEx);
+            }
         }
 #endif
     }
@@ -91,6 +102,20 @@ namespace eighty
             return 0;
         }
 
+        // Set OpenGL attributes — must be before SDL_CreateWindow
+#if defined(IMGUI_IMPL_OPENGL_ES3)
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#else
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+#endif
+        // Request alpha channel in framebuffer — required for per-pixel transparency
+        // (DWM compositing uses the alpha from glClearColor to make pixels transparent)
+        SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+
         // Create SDL window — read persisted size from Globals if available
         int initW = 1200, initH = 800;
         {
@@ -113,17 +138,6 @@ namespace eighty
             SDL_Quit();
             return 1;
         }
-
-        // Set OpenGL attributes
-#if defined(IMGUI_IMPL_OPENGL_ES3)
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-#else
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-#endif
 
         // Open GL initialization
         glContext_ = SDL_GL_CreateContext(window_);
@@ -320,7 +334,7 @@ namespace eighty
         SDL_GetWindowSize(window_, &mainWindowSize_.x, &mainWindowSize_.y);
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+        glClearColor(clearColor_[0], clearColor_[1], clearColor_[2], clearColor_[3]);
         glEnable(GL_DEPTH_TEST);
         glViewport(0, 0, mainWindowSize_.x, mainWindowSize_.y);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -429,9 +443,15 @@ namespace eighty
     {
         if (initialized_)
         {
+            // Unregister hotkeys before Shutdown (they're registered on hwnd_)
+            if (appConfig_)
+            {
+                int id = 1;
+                for (auto& entry : appConfig_->All())
+                    if (entry.vkKey != 0)
+                        platform_->UnregisterGlobalHotkey(id++);
+            }
             platform_->Shutdown();
-            platform_->UnregisterGlobalHotkey(1);
-            platform_->UnregisterGlobalHotkey(2);
 
             // Cleanup ImGui
             ImGui_ImplOpenGL3_Shutdown();
@@ -681,13 +701,42 @@ namespace eighty
         return keyboardCapture_;
     }
 
+    float SDL2App::ConsumeHookScrollDelta()
+    {
+        float d = hookScrollDelta_;
+        hookScrollDelta_ = 0.f;
+        return d;
+    }
+
+    void SDL2App::SetAppConfig(AppConfig* config)
+    {
+        appConfig_ = config;
+        RegisterAllHotkeys();
+    }
+
+    void SDL2App::RegisterAllHotkeys()
+    {
+        if (!appConfig_ || !platform_) return;
+
+        // Register all AppConfig toggle hotkeys as global OS hotkeys
+        int hotkeyId = 1;
+        for (auto& entry : appConfig_->All())
+        {
+            if (entry.vkKey != 0)
+            {
+                platform_->RegisterGlobalHotkey(hotkeyId++, entry.vkKey);
+                spdlog::info("[SDL2App] Registered global hotkey {} -> '{}'",
+                             entry.keyLabel, entry.displayName);
+            }
+        }
+    }
+
     void SDL2App::DrainHookEvents()
     {
         if (!keyboardCapture_) return;
 
         std::vector<PlatformKeyEvent> events;
         platform_->DrainHookEvents(events);
-        if (events.empty()) return;
 
         ImGuiIO& io = ImGui::GetIO();
         for (auto& ev : events)
@@ -698,5 +747,12 @@ namespace eighty
             if (ev.pressed && ev.ch != 0)
                 io.AddInputCharacterUTF16(static_cast<ImWchar16>(ev.ch));
         }
+
+        // Drain mouse scroll captured by global hook — accumulate for ChatPanel
+        // (don't use io.AddMouseWheelEvent, it only scrolls the window under cursor)
+        float wheelY = 0.f;
+        platform_->DrainHookMouseWheel(wheelY);
+        if (wheelY != 0.f)
+            hookScrollDelta_ += wheelY;
     }
 }

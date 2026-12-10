@@ -75,10 +75,59 @@ namespace eighty::ui
         else                   snprintf(buf, bufSize, "%lldd",   (long long)(secs / 86400));
     }
 
+    // --- ChatOnly / Overlay view mode layout ---
+    // Margins applied at the SDL window level (the window IS the overlay).
+    // This means the margins are real screen space with no window, so clicks pass through.
+    inline constexpr float kOverlayMarginLeft  = 0.25f;  // 25% left margin
+    inline constexpr float kOverlayMarginRight = 0.25f;  // 25% right margin
+    inline constexpr float kOverlayMarginTop   = 0.02f;  // 2% top margin
+    inline constexpr float kOverlayMarginBottom= 0.02f;  // 2% bottom margin
+    inline constexpr float kOverlayHeightFrac  = 0.50f;  // top 50% of screen
+
+    // --- Overlay theme colors (dim, high-contrast text) ---
+    inline constexpr float  kOverlayBgAlpha     = 0.25f;
+    inline constexpr ImVec4 kOverlayBg          = {0.03f, 0.03f, 0.05f, kOverlayBgAlpha};
+    inline constexpr ImVec4 kOverlayChildBg     = {0.04f, 0.04f, 0.06f, kOverlayBgAlpha};
+    inline constexpr ImVec4 kOverlayText        = {0.92f, 0.92f, 0.95f, 0.95f};
+    inline constexpr ImVec4 kOverlayTextDim     = {0.55f, 0.55f, 0.60f, 0.80f};
+    inline constexpr ImVec4 kOverlayBorder      = {0.30f, 0.30f, 0.35f, 0.20f};
+    inline constexpr ImVec4 kOverlayFrameBg     = {0.08f, 0.08f, 0.12f, 0.50f};
+    inline constexpr ImVec4 kOverlayButton      = {0.12f, 0.12f, 0.18f, 0.50f};
+    inline constexpr ImVec4 kOverlayButtonHover = {0.22f, 0.22f, 0.30f, 0.65f};
+    inline constexpr ImVec4 kOverlayScrollbar   = {0.08f, 0.08f, 0.12f, 0.30f};
+    inline constexpr ImVec4 kOverlayScrollGrab  = {0.25f, 0.25f, 0.32f, 0.45f};
+
     // Apply ImGui's built-in dark theme
     inline void ApplyDefaultTheme()
     {
         ImGui::StyleColorsDark();
+    }
+
+    // Push overlay theme colors (call PopOverlayTheme after drawing)
+    inline void PushOverlayTheme()
+    {
+        ImGui::PushStyleColor(ImGuiCol_WindowBg,        kOverlayBg);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg,         kOverlayChildBg);
+        ImGui::PushStyleColor(ImGuiCol_Text,            kOverlayText);
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled,    kOverlayTextDim);
+        ImGui::PushStyleColor(ImGuiCol_Border,          kOverlayBorder);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg,         kOverlayFrameBg);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,  kOverlayButtonHover);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive,   kOverlayFrameBg);
+        ImGui::PushStyleColor(ImGuiCol_Button,          kOverlayButton);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,   kOverlayButtonHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,    kOverlayButton);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg,     kOverlayScrollbar);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab,   kOverlayScrollGrab);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, kOverlayScrollGrab);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive,  kOverlayScrollGrab);
+        ImGui::PushStyleColor(ImGuiCol_Separator,       kOverlayBorder);
+    }
+    inline constexpr int kOverlayThemeColorCount = 16;
+
+    inline void PopOverlayTheme()
+    {
+        ImGui::PopStyleColor(kOverlayThemeColorCount);
     }
 
 } // namespace eighty::ui

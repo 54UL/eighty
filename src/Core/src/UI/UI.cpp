@@ -166,6 +166,24 @@ namespace eighty
             };
         }
 
+        // View mode cycling via F9 (works globally via OS hotkey)
+        if (auto* e = config_.Find("view_mode_cycle"))
+        {
+            e->onChange = [this, e](bool) {
+                ViewMode next;
+                switch (viewMode_)
+                {
+                case ViewMode::Normal:   next = ViewMode::ChatOnly; break;
+                case ViewMode::ChatOnly: next = ViewMode::Hidden;   break;
+                case ViewMode::Hidden:   next = ViewMode::Normal;   break;
+                default:                 next = ViewMode::Normal;    break;
+                }
+                ApplyViewMode(next);
+                // Reset to false so DispatchHotkey toggle always triggers
+                e->value = false;
+            };
+        }
+
         // Wire AppConfig into SDL2App for hotkey dispatch
         if (app)
         {
@@ -284,47 +302,61 @@ namespace eighty
             }
         }
 
-        ShowDockSpace();
-
-        if (showChatHistory_)
+        // Branch rendering based on view mode
+        if (viewMode_ == ViewMode::Normal)
         {
-            chatHistoryPanel_->Draw(&showChatHistory_);
-            if (chatHistoryPanel_->ConversationChanged() && chatPanel_)
-                chatPanel_->ScrollToBottom();
+            ShowDockSpace();
+
+            if (showChatHistory_)
+            {
+                chatHistoryPanel_->Draw(&showChatHistory_);
+                if (chatHistoryPanel_->ConversationChanged() && chatPanel_)
+                    chatPanel_->ScrollToBottom();
+            }
+
+            if (showChat_)
+                chatPanel_->Draw(&showChat_);
+
+            if (showDashboard_)
+                dashboardPanel_->Draw(&showDashboard_);
+
+            if (showServerLauncher_)
+                serverLauncherPanel_->Draw(&showServerLauncher_);
+
+            if (showThreadsDebugger_)
+                ShowThreadsDebugger();
+
+            if (showStyleEditor_)
+            {
+                ImGui::Begin("Style Editor", &showStyleEditor_);
+                ImGui::ShowStyleEditor();
+                ImGui::End();
+            }
+
+            if (showOptions_)
+                ShowOptions();
+
+            if (showKeybindings_)
+                keybindingPanel_->Draw(&showKeybindings_);
+
+            if (showScreenViewer_)
+                screenViewerPanel_->Draw(&showScreenViewer_);
+
+            if (showStats_)
+                statsPanel_->Draw(&showStats_);
         }
-
-        if (showChat_)
-            chatPanel_->Draw(&showChat_);
-
-        if (showDashboard_)
-            dashboardPanel_->Draw(&showDashboard_);
-
-        if (showServerLauncher_)
-            serverLauncherPanel_->Draw(&showServerLauncher_);
-
-        if (showThreadsDebugger_)
-            ShowThreadsDebugger();
-
-        if (showStyleEditor_)
+        else if (viewMode_ == ViewMode::ChatOnly)
         {
-            ImGui::Begin("Style Editor", &showStyleEditor_);
-            ImGui::ShowStyleEditor();
-            ImGui::End();
+            // Full-window chat overlay — no dock space, no other panels
+            if (chatPanel_)
+                chatPanel_->DrawOverlay();
+
+            DrawOverlayStatus(ImGui::GetMainViewport());
         }
+        // Hidden mode: render nothing (transparent window)
 
-        if (showOptions_)
-            ShowOptions();
-
-        if (showKeybindings_)
-            keybindingPanel_->Draw(&showKeybindings_);
-
-        if (showScreenViewer_)
-            screenViewerPanel_->Draw(&showScreenViewer_);
-
-        if (showStats_)
-            statsPanel_->Draw(&showStats_);
-
-        RenderToasts();
+        if (viewMode_ != ViewMode::Hidden)
+            RenderToasts();
     }
 
     void UI::TickUI()
@@ -342,6 +374,39 @@ namespace eighty
 
         PollClipboard();
         PollSpeechResults();
+
+        // Ctrl+Shift press-and-release cycles view mode
+        {
+            bool ctrlDown  = ImGui::GetIO().KeyCtrl;
+            bool shiftDown = ImGui::GetIO().KeyShift;
+            bool down = ctrlDown && shiftDown;
+            if (!down && ctrlShiftWasDown_)
+            {
+                // Released — cycle
+                ViewMode next;
+                switch (viewMode_)
+                {
+                case ViewMode::Normal:   next = ViewMode::ChatOnly; break;
+                case ViewMode::ChatOnly: next = ViewMode::Hidden;   break;
+                case ViewMode::Hidden:   next = ViewMode::Normal;   break;
+                default:                 next = ViewMode::Normal;    break;
+                }
+                ApplyViewMode(next);
+            }
+            ctrlShiftWasDown_ = down;
+        }
+
+        // Feed hook scroll delta to chat panel
+        if (chatPanel_)
+        {
+            auto* app = engine_->appInstance_.get();
+            if (app)
+            {
+                float scroll = app->ConsumeHookScrollDelta();
+                if (scroll != 0.f)
+                    chatPanel_->AddScrollDelta(scroll);
+            }
+        }
     }
 
     void UI::PollClipboard()
@@ -540,10 +605,23 @@ namespace eighty
                 if (entry.vkKey != 0)
                     label += " (" + entry.keyLabel + ")";
 
-                if (ImGui::Checkbox(label.c_str(), &entry.value))
+                // Render cycle actions as buttons, not checkboxes
+                if (entry.id == "view_mode_cycle")
+                {
+                    const char* modeLabel =
+                        viewMode_ == ViewMode::Normal   ? "Normal" :
+                        viewMode_ == ViewMode::ChatOnly ? "Chat Only" : "Hidden";
+                    std::string btnLabel = label + "  [" + modeLabel + "]";
+                    if (ImGui::Button(btnLabel.c_str()))
+                    {
+                        if (entry.onChange) entry.onChange(true);
+                    }
+                }
+                else if (ImGui::Checkbox(label.c_str(), &entry.value))
                 {
                     if (entry.onChange) entry.onChange(entry.value);
                 }
+
                 if (!entry.tooltip.empty())
                 {
                     ImGui::SameLine();
@@ -1279,6 +1357,120 @@ namespace eighty
                 ImGui::TreePop();
             }
         }
+    }
+
+    void UI::ApplyViewMode(ViewMode mode)
+    {
+        auto* app = engine_->appInstance_.get();
+        auto* sdl2app = dynamic_cast<SDL2App*>(app);
+        SDL_Window* win = sdl2app ? sdl2app->GetMainWindow() : nullptr;
+
+        ViewMode prevMode = viewMode_;
+        viewMode_ = mode;
+
+        // Save geometry when leaving Normal mode so we can restore it later
+        if (prevMode == ViewMode::Normal && mode != ViewMode::Normal && win)
+        {
+            SDL_GetWindowPosition(win, &savedWinX_, &savedWinY_);
+            SDL_GetWindowSize(win, &savedWinW_, &savedWinH_);
+            savedGeometry_ = true;
+        }
+
+        if (!win)
+        {
+            spdlog::info("[UI] ViewMode -> {} (no SDL window)",
+                mode == ViewMode::Normal ? "Normal" :
+                mode == ViewMode::ChatOnly ? "ChatOnly" : "Hidden");
+            return;
+        }
+
+        switch (mode)
+        {
+        case ViewMode::Normal:
+            sdl2app->GetPlatform().SetTransparentComposition(false);
+            SDL_SetWindowBordered(win, SDL_TRUE);
+            SDL_SetWindowResizable(win, SDL_TRUE);
+            sdl2app->SetClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+            SDL_SetWindowOpacity(win, sdl2app->GetOpacity());
+            if (savedGeometry_)
+            {
+                SDL_SetWindowSize(win, savedWinW_, savedWinH_);
+                SDL_SetWindowPosition(win, savedWinX_, savedWinY_);
+                savedGeometry_ = false;
+            }
+            // Force dock layout rebuild so Chat returns to its docked position
+            dockLayoutBuilt_ = false;
+            break;
+
+        case ViewMode::ChatOnly:
+        {
+            // Borderless, transparent, overlay-sized (margins at window level = click-through edges)
+            SDL_SetWindowBordered(win, SDL_FALSE);
+            SDL_SetWindowResizable(win, SDL_FALSE);
+            SDL_SetWindowOpacity(win, 1.0f);  // per-pixel alpha handles transparency
+            sdl2app->SetClearColor(0.f, 0.f, 0.f, 0.f);
+            sdl2app->GetPlatform().SetTransparentComposition(true);
+
+            int displayIdx = SDL_GetWindowDisplayIndex(win);
+            SDL_Rect bounds;
+            SDL_GetDisplayUsableBounds(displayIdx >= 0 ? displayIdx : 0, &bounds);
+
+            // Apply margins at the SDL window level so edges have no window (click-through)
+            int marginL = (int)(bounds.w * ui::kOverlayMarginLeft);
+            int marginR = (int)(bounds.w * ui::kOverlayMarginRight);
+            int marginT = (int)(bounds.h * ui::kOverlayMarginTop);
+            int marginB = (int)(bounds.h * ui::kOverlayMarginBottom);
+            int h = (int)(bounds.h * ui::kOverlayHeightFrac) - marginT - marginB;
+            int w = bounds.w - marginL - marginR;
+            SDL_SetWindowSize(win, w, h);
+            SDL_SetWindowPosition(win, bounds.x + marginL, bounds.y + marginT);
+
+            if (prevMode == ViewMode::Hidden)
+            {
+                SDL_ShowWindow(win);
+                SDL_RaiseWindow(win);
+            }
+            break;
+        }
+
+        case ViewMode::Hidden:
+            // Just hide the window — hotkeys still work, clicks pass through naturally
+            SDL_HideWindow(win);
+            break;
+        }
+
+        // Bring window to foreground when returning to Normal
+        if (prevMode == ViewMode::Hidden && mode == ViewMode::Normal)
+        {
+            SDL_ShowWindow(win);
+            SDL_RaiseWindow(win);
+        }
+
+        spdlog::info("[UI] ViewMode -> {}",
+            mode == ViewMode::Normal ? "Normal" :
+            mode == ViewMode::ChatOnly ? "ChatOnly" : "Hidden");
+    }
+
+    void UI::DrawOverlayStatus(ImGuiViewport* vp)
+    {
+        // Small label pinned to top-right of the SDL window (not screen)
+        const char* hint = "F9: cycle view";
+
+        ImVec2 textSize = ImGui::CalcTextSize(hint);
+        float pad = 6.f;
+        // Position relative to SDL window's right edge (vp->Pos is window origin)
+        ImVec2 pos(vp->Pos.x + vp->Size.x - textSize.x - pad * 3,
+                   vp->Pos.y + pad);
+
+        ImGui::SetNextWindowPos(pos);
+        ImGui::SetNextWindowBgAlpha(0.25f);
+        ImGui::Begin("##OverlayStatus", nullptr,
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoDocking |
+            ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
+        ImGui::TextDisabled("%s", hint);
+        ImGui::End();
     }
 
 } // namespace eighty

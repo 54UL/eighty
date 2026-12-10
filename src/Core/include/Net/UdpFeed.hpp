@@ -349,6 +349,7 @@ namespace eighty
         };
         mutable std::mutex              sendQueueMutex_;
         std::vector<QueuedPacket>       sendQueue_;
+        void DropOldVideoFromSendQueue();  // must be called under sendQueueMutex_
 
         static constexpr double kConnectTimeoutSec   = 5.0;
         static constexpr double kReconnectDelaySec   = 5.0;

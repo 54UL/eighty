@@ -576,8 +576,16 @@ namespace eighty
             cfg = config_;
         }
 
-        if (!cfg.audioEnabled || !audioService_ || !audioService_->IsCapturing())
+        if (!cfg.audioEnabled || !audioService_)
         {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            return;
+        }
+
+        // Auto-start audio capture when enabled via toggle (avoids requiring restart)
+        if (!audioService_->IsCapturing())
+        {
+            audioService_->StartCapture();
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             return;
         }
@@ -869,6 +877,21 @@ namespace eighty
         return static_cast<float>(nowMs - last) / 1000.f;
     }
 
+    float CaptureStream::GetTimeSinceLastFrame() const
+    {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        if (frameArrivalTime_.time_since_epoch().count() == 0) return -1.f;
+        return std::chrono::duration<float>(
+            std::chrono::steady_clock::now() - frameArrivalTime_).count();
+    }
+
+    uint32_t CaptureStream::GetSeqGap() const
+    {
+        uint32_t received = frameSeq_.load();
+        uint32_t decoded  = decodedSeq_.load();
+        return (received > decoded) ? (received - decoded) : 0;
+    }
+
     // ------------------------------------------------------------------
     // Async decode via ThreadRegistry
     // ------------------------------------------------------------------
@@ -1079,6 +1102,18 @@ namespace eighty
             h264Decoder_.reset();
         }
 
+        // Burst detection: if frames arrive much faster than the stream FPS,
+        // we're draining a buffer backlog. Drop intermediate frames — only
+        // decode the latest to catch up to real-time.
+        auto now = std::chrono::steady_clock::now();
+        float msSinceLastArrival = std::chrono::duration<float, std::milli>(
+            now - lastVideoArrival_).count();
+        lastVideoArrival_ = now;
+
+        // If this frame arrived < 2ms after the previous one, it's part of a burst.
+        // Don't decode it — just update the compressed frame for the next decode cycle.
+        bool isBurst = (msSinceLastArrival < 2.0f) && (frameSeq_.load() > 0);
+
         frame.data.assign(ptr, ptr + dataLen);
         uint32_t seq = frame.seq;
 
@@ -1087,9 +1122,17 @@ namespace eighty
             std::lock_guard<std::mutex> lock(frameMutex_);
             latestFrame_ = std::move(frame);
             needsDecode_ = true;
-            frameArrivalTime_ = std::chrono::steady_clock::now();
+            frameArrivalTime_ = now;
         }
         frameSeq_ = seq;
+
+        // During bursts, skip decode to drain the backlog quickly.
+        // The decode chain will pick up the latest frame when it finishes.
+        if (isBurst && decoding_.load())
+        {
+            droppedFrames_++;
+            return;
+        }
 
         // Submit async decode to thread pool
         SubmitDecode();

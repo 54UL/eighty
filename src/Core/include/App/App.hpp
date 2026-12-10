@@ -69,6 +69,7 @@ namespace eighty
         virtual bool HasFocus() const { return true; }
         virtual void SetKeyboardCapture(bool enabled) { (void)enabled; }
         virtual bool GetKeyboardCapture() const { return false; }
+        virtual float ConsumeHookScrollDelta() { return 0.f; }
     };
 }
 

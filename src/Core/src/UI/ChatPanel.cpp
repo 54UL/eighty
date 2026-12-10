@@ -24,12 +24,47 @@ namespace eighty
         }
 
         ImGui::Begin("Chat", open);
+        DrawContent();
+        ImGui::End();
+    }
 
-        // Chat history area — fill everything except the input bar at the bottom
-        float inputBarHeight = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
+    void ChatPanel::DrawOverlay()
+    {
+        DrainResponses();
+
+        if (!pendingInput_.empty() && !waiting_)
+        {
+            inputBuf_ = pendingInput_;
+            pendingInput_.clear();
+            SendMessage();
+        }
+
+        // Fill the entire viewport — margins are handled at the SDL window level
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->Pos);
+        ImGui::SetNextWindowSize(vp->Size);
+
+        ImGuiWindowFlags flags =
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar;
+
+        ui::PushOverlayTheme();
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 8));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+        ImGui::Begin("Chat", nullptr, flags);
+        DrawOverlayContent();
+        ImGui::End();
+        ImGui::PopStyleVar(3);
+        ui::PopOverlayTheme();
+    }
+
+    // ---- Shared message history area ----
+    void ChatPanel::DrawHistory(float inputBarHeight)
+    {
         ImGui::BeginChild("ChatHistory", ImVec2(0, -inputBarHeight), true);
 
-        // Decay "Copied!" feedback timer
         if (copiedTimer_ > 0.f)
             copiedTimer_ -= ImGui::GetIO().DeltaTime;
 
@@ -62,7 +97,6 @@ namespace eighty
                 else
                     ImGui::TextColored(ui::kColorAccent, "You:");
 
-                // Selectable read-only text for user messages
                 ImGui::PushID(idx + 10000);
                 ImVec2 textSize = ImGui::CalcTextSize(msg.content.c_str(), nullptr, false,
                     ImGui::GetContentRegionAvail().x);
@@ -101,6 +135,15 @@ namespace eighty
                 spinner[(int)(time * 4.f) % 4], elapsed);
         }
 
+        // Apply global scroll delta (from keyboard+scroll focus hook)
+        if (pendingScrollDelta_ != 0.f)
+        {
+            float lineH = ImGui::GetTextLineHeightWithSpacing();
+            float newY = ImGui::GetScrollY() - pendingScrollDelta_ * lineH * 3.f;
+            ImGui::SetScrollY(newY);
+            pendingScrollDelta_ = 0.f;
+        }
+
         if (scrollToBottom_)
         {
             ImGui::SetScrollHereY(1.0f);
@@ -108,25 +151,29 @@ namespace eighty
         }
 
         ImGui::EndChild();
+    }
 
-        // ---- Input bar: [input field fills width] [AI] [New] [Clear] ----
-        float aiBtnWidth    = ImGui::CalcTextSize("AI").x + ImGui::GetStyle().FramePadding.x * 2.f;
-        float newBtnWidth   = ImGui::CalcTextSize("New").x + ImGui::GetStyle().FramePadding.x * 2.f;
-        float clearBtnWidth = ImGui::CalcTextSize("Clear").x + ImGui::GetStyle().FramePadding.x * 2.f;
+    // ---- Unified input bar (compact=true for overlay, false for normal) ----
+    void ChatPanel::DrawInputBar(bool compact)
+    {
         float spacing = ImGui::GetStyle().ItemSpacing.x;
-
-        // No-API-key warning width (so we can reserve space if needed)
         bool noApi = !ctx_.chat || !ctx_.chat->IsAvailable();
-        float warnWidth = 0.f;
-        if (noApi)
-            warnWidth = ImGui::CalcTextSize("(no API key)").x + spacing;
 
-        // Input field: fill remaining width after buttons (and optional warning)
+        // AI toggle label: "AI" when on, "CH" (chat-only, no AI) when off
+        const char* aiLabel = aiEnabled_ ? "AI" : "CH";
+        float aiBtnW = ImGui::CalcTextSize(aiLabel).x + ImGui::GetStyle().FramePadding.x * 2.f;
+
+        // Right-side buttons
+        float sendBtnW = ImGui::CalcTextSize(">").x + ImGui::GetStyle().FramePadding.x * 2.f;
+        float clearBtnW = compact ? 0.f : (ImGui::CalcTextSize("Clear").x + ImGui::GetStyle().FramePadding.x * 2.f + spacing);
+        float warnW = noApi ? (ImGui::CalcTextSize("no key").x + spacing) : 0.f;
+
         float inputWidth = ImGui::GetContentRegionAvail().x
-            - aiBtnWidth - newBtnWidth - clearBtnWidth - spacing * 3.f - warnWidth;
-        if (inputWidth < 100.f) inputWidth = 100.f;
+            - sendBtnW - aiBtnW - clearBtnW - warnW - spacing * 2.f;
+        if (inputWidth < 80.f) inputWidth = 80.f;
 
-        if (keyboardFocus)
+        // Auto-focus in overlay, manual in normal
+        if (compact || keyboardFocus)
             ImGui::SetKeyboardFocusHere();
 
         ImGui::PushItemWidth(inputWidth);
@@ -134,51 +181,83 @@ namespace eighty
             ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::PopItemWidth();
 
-        // Send on Enter
         bool canSend = !waiting_ && !inputBuf_.empty();
         if (enterPressed && canSend)
         {
             SendMessage();
-            // Re-focus the input after sending so you can keep typing
             ImGui::SetKeyboardFocusHere(-1);
         }
 
-        // AI toggle button
+        // Send button
         ImGui::SameLine();
-        bool aiWasOff = !aiEnabled_;
-        if (aiWasOff)
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
-        if (ImGui::Button("AI"))
-            aiEnabled_ = !aiEnabled_;
-        if (aiWasOff)
-            ImGui::PopStyleColor();
+        if (!canSend) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.35f);
+        if (ImGui::Button(">") && canSend)
+        {
+            SendMessage();
+            ImGui::SetKeyboardFocusHere(-1);
+        }
+        if (!canSend) ImGui::PopStyleVar();
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("AI processing: %s", aiEnabled_ ? "ON" : "OFF");
+            ImGui::SetTooltip("Send (Enter)");
 
-        // New Chat button
+        // AI / CH toggle — colored button with text label
         ImGui::SameLine();
-        if (ImGui::Button("New"))
+        ImVec4 aiOn(0.15f, 0.55f, 0.30f, 1.f);
+        ImVec4 aiOff(0.45f, 0.35f, 0.15f, 1.f);
+        ImVec4 btnCol = aiEnabled_ ? aiOn : aiOff;
+        ImVec4 btnHov(std::min(btnCol.x + 0.12f, 1.f),
+                      std::min(btnCol.y + 0.12f, 1.f),
+                      std::min(btnCol.z + 0.12f, 1.f), 1.f);
+        ImGui::PushStyleColor(ImGuiCol_Button, btnCol);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, btnHov);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, btnCol);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
+        if (ImGui::Button(aiLabel))
+            aiEnabled_ = !aiEnabled_;
+        ImGui::PopStyleColor(4);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s\nAI: sends to Claude\nCH: chat-only (no AI)", aiEnabled_ ? "Mode: AI" : "Mode: Chat");
+
+        // Clear button (normal mode only)
+        if (!compact)
         {
-            history_.NewConversation();
-            waiting_ = false;
-            scrollToBottom_ = true;
+            ImGui::SameLine();
+            if (ImGui::Button("Clear"))
+            {
+                history_.ClearActive();
+                waiting_ = false;
+            }
         }
 
-        // Clear button
-        ImGui::SameLine();
-        if (ImGui::Button("Clear"))
-        {
-            history_.ClearActive();
-            waiting_ = false;
-        }
-
+        // No-API warning
         if (noApi)
         {
             ImGui::SameLine();
-            ImGui::TextColored(ui::kColorWarning, "(no API key)");
+            ImGui::TextColored(ui::kColorWarning, "no key");
         }
 
-        ImGui::End();
+        // Waiting indicator
+        if (waiting_)
+        {
+            ImGui::SameLine();
+            float t = (float)ImGui::GetTime();
+            const char* dots[] = {".", "..", "..."};
+            ImGui::TextColored(ui::kOverlayTextDim, "%s", dots[((int)(t * 2.f)) % 3]);
+        }
+    }
+
+    void ChatPanel::DrawContent()
+    {
+        float inputBarHeight = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
+        DrawHistory(inputBarHeight);
+        DrawInputBar(false);
+    }
+
+    void ChatPanel::DrawOverlayContent()
+    {
+        float inputBarHeight = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
+        DrawHistory(inputBarHeight);
+        DrawInputBar(true);
     }
 
     void ChatPanel::SendMessage()

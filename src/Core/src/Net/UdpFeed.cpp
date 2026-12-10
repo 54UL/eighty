@@ -598,6 +598,18 @@ namespace eighty
     {
         if (!data || len == 0) return;
         std::lock_guard<std::mutex> lock(streamQueueMutex_);
+        // Drop old video frames from the queue — only the latest matters.
+        // Audio chunks are tiny and kept.
+        if (len >= 1 && static_cast<NetMsgType>(data[0]) == NetMsgType::ScreenFrame)
+        {
+            for (auto it = streamQueue_.begin(); it != streamQueue_.end(); )
+            {
+                if (!it->empty() && static_cast<NetMsgType>((*it)[0]) == NetMsgType::ScreenFrame)
+                    it = streamQueue_.erase(it);
+                else
+                    ++it;
+            }
+        }
         streamQueue_.emplace_back(data, data + len);
     }
 
@@ -784,6 +796,9 @@ namespace eighty
     {
         if (!data || len == 0) return;
         std::lock_guard<std::mutex> lock(sendQueueMutex_);
+        // Drop old video frames — only the latest matters
+        if (len >= 1 && static_cast<NetMsgType>(data[0]) == NetMsgType::ScreenFrame)
+            DropOldVideoFromSendQueue();
         sendQueue_.push_back({std::vector<uint8_t>(data, data + len), CHAN_STREAM, ENET_PACKET_FLAG_UNSEQUENCED});
     }
 
@@ -791,7 +806,23 @@ namespace eighty
     {
         if (data.empty()) return;
         std::lock_guard<std::mutex> lock(sendQueueMutex_);
+        // Drop old video frames — only the latest matters
+        if (data.size() >= 1 && static_cast<NetMsgType>(data[0]) == NetMsgType::ScreenFrame)
+            DropOldVideoFromSendQueue();
         sendQueue_.push_back({std::move(data), CHAN_STREAM, ENET_PACKET_FLAG_UNSEQUENCED});
+    }
+
+    void FeedClient::DropOldVideoFromSendQueue()
+    {
+        // Remove old video frames from queue to prevent buffer bloat.
+        for (auto it = sendQueue_.begin(); it != sendQueue_.end(); )
+        {
+            if (it->channel == CHAN_STREAM && !it->data.empty()
+                && static_cast<NetMsgType>(it->data[0]) == NetMsgType::ScreenFrame)
+                it = sendQueue_.erase(it);
+            else
+                ++it;
+        }
     }
 
     void FeedClient::FlushSendQueue()

@@ -35,6 +35,7 @@ namespace eighty
         bool IsKeyboardHookInstalled() const override;
         bool WasHookToggleRequested() override;
         void DrainHookEvents(std::vector<PlatformKeyEvent>& out) override;
+        void DrainHookMouseWheel(float& deltaY) override;
 
         void CreateTrayIcon(const char* tooltip, std::function<void()> onExit) override;
         void RemoveTrayIcon() override;
@@ -42,13 +43,18 @@ namespace eighty
 
         uint32_t GetClipboardSequence() override;
         std::string GetClipboardText() override;
+        void SetTransparentComposition(bool enabled) override;
 
         HWND GetHWND() const { return hwnd_; }
 
     private:
-        static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+        static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+        void CreateHiddenOwner();
+        void DestroyHiddenOwner();
 
         HWND    hwnd_         = nullptr;
+        HWND    hiddenOwner_  = nullptr;   // invisible owner - hides main window from EnumWindows pickers
         WNDPROC origWndProc_  = nullptr;
         bool    trayCreated_  = false;
         bool    alwaysOnTop_  = false;
@@ -56,6 +62,7 @@ namespace eighty
 
         KeyboardHook keyboardHook_;
         std::function<void()> trayExitCallback_;
+        std::vector<int> hotkeyQueue_;     // VK codes from WM_HOTKEY, drained by PollHotkey
     };
 
 } // namespace eighty

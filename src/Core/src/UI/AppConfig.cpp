@@ -111,6 +111,10 @@ void AppConfig::RegisterDefaults()
     Register("exclude_capture", "Exclude from Screen Capture",
              true, 0,
              "Hides this window from screenshots and screen recordings.\nWindows only (WDA_EXCLUDEFROMCAPTURE).");
+
+    Register("view_mode_cycle", "Cycle View Mode",
+             false, 0x78 /*VK_F9*/,
+             "Cycles between Normal, Chat Only, and Hidden modes.");
 }
 
 std::string AppConfig::VkToLabel(int vk)

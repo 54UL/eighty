@@ -107,6 +107,10 @@ namespace eighty
         float GetNetworkSendFps() const { return networkSendFps_.load(); }
         // Receive-side: ms from frame arrival to decode complete (processing delay)
         float GetDecodeDelayMs() const { return decodeDelayMs_.load(); }
+        // Receive-side: seconds since the last frame was received (stale = no new frames)
+        float GetTimeSinceLastFrame() const;
+        // Seq gap: how many frames behind the latest received (0 = up to date)
+        uint32_t GetSeqGap() const;
 
         int GetScreenWidth() const;
         int GetScreenHeight() const;
@@ -202,6 +206,7 @@ namespace eighty
         std::atomic<float>  networkSendFps_{0.f};
         int                 netSendFrameCount_ = 0;
         std::chrono::steady_clock::time_point netSendLastFpsTime_;
+        std::chrono::steady_clock::time_point lastVideoArrival_;  // burst detection
         std::atomic<VideoCodec> lastReceivedCodec_{VideoCodec::JPEG};
         std::atomic<VideoCodec> lastSentCodec_{VideoCodec::JPEG};
         std::atomic<int>    lastFrameBytes_{0};

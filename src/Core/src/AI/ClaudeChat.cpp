@@ -9,6 +9,11 @@
 #include <sstream>
 #include <array>
 #include <cstdio>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#undef SendMessage
+#endif
 
 namespace eighty
 {
@@ -160,12 +165,83 @@ namespace eighty
 
         // Use < redirection (direct file-to-stdin, encoding-safe on all platforms)
 #ifdef _WIN32
-        std::string fullCmd = cmd + " < \"" + msgTmpPath + "\" 2>&1";
-        FILE* pipe = _popen(fullCmd.c_str(), "r");
+        // Use CreateProcess with CREATE_NO_WINDOW to suppress the console flash.
+        // _popen spawns a visible cmd.exe window which is disruptive for a GUI app.
+        std::string fullCmd = "cmd.exe /C " + cmd + " < \"" + msgTmpPath + "\" 2>&1";
+
+        SECURITY_ATTRIBUTES sa = {};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE hReadPipe = nullptr, hWritePipe = nullptr;
+        if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0))
+        {
+            resp.ok = false;
+            resp.error = "Failed to create pipe for claude CLI";
+            spdlog::error("[ClaudeChat] {}", resp.error);
+            return resp;
+        }
+        SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+
+        STARTUPINFOA si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hWritePipe;
+        si.hStdError  = hWritePipe;
+        si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+
+        PROCESS_INFORMATION pi = {};
+        BOOL launched = CreateProcessA(
+            nullptr, fullCmd.data(), nullptr, nullptr, TRUE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        CloseHandle(hWritePipe);  // close write end in parent so reads will EOF
+
+        if (!launched)
+        {
+            CloseHandle(hReadPipe);
+            resp.ok = false;
+            resp.error = "Failed to launch claude CLI";
+            spdlog::error("[ClaudeChat] {}", resp.error);
+            return resp;
+        }
+
+        std::string output;
+        std::array<char, 4096> buf;
+
+        // Read CLI output with timeout to prevent indefinite blocking
+        auto readFuture = std::async(std::launch::async, [&hReadPipe, &output, &buf]() {
+            DWORD bytesRead = 0;
+            while (ReadFile(hReadPipe, buf.data(), (DWORD)buf.size() - 1, &bytesRead, nullptr) && bytesRead > 0)
+            {
+                buf[bytesRead] = '\0';
+                output += buf.data();
+            }
+        });
+
+        if (readFuture.wait_for(std::chrono::seconds(config_.cliTimeoutSeconds)) == std::future_status::timeout)
+        {
+            TerminateProcess(pi.hProcess, 1);
+            readFuture.wait();
+            CloseHandle(hReadPipe);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            resp.ok = false;
+            resp.error = "Claude CLI timed out after " + std::to_string(config_.cliTimeoutSeconds) + " seconds";
+            spdlog::error("[ClaudeChat] {}", resp.error);
+            return resp;
+        }
+
+        readFuture.wait();
+        CloseHandle(hReadPipe);
+        WaitForSingleObject(pi.hProcess, 1000);
+        DWORD dwExitCode = 0;
+        GetExitCodeProcess(pi.hProcess, &dwExitCode);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        int exitCode = static_cast<int>(dwExitCode);
 #else
         std::string fullCmd = cmd + " < '" + msgTmpPath + "' 2>&1";
         FILE* pipe = popen(fullCmd.c_str(), "r");
-#endif
 
         if (!pipe)
         {
@@ -178,7 +254,6 @@ namespace eighty
         std::string output;
         std::array<char, 4096> buf;
 
-        // Read CLI output with timeout to prevent indefinite blocking
         auto readFuture = std::async(std::launch::async, [&pipe, &output, &buf]() {
             while (fgets(buf.data(), (int)buf.size(), pipe))
                 output += buf.data();
@@ -186,20 +261,13 @@ namespace eighty
 
         if (readFuture.wait_for(std::chrono::seconds(config_.cliTimeoutSeconds)) == std::future_status::timeout)
         {
-#ifdef _WIN32
-            _pclose(pipe);
-#else
             pclose(pipe);
-#endif
             resp.ok = false;
             resp.error = "Claude CLI timed out after " + std::to_string(config_.cliTimeoutSeconds) + " seconds";
             spdlog::error("[ClaudeChat] {}", resp.error);
             return resp;
         }
 
-#ifdef _WIN32
-        int exitCode = _pclose(pipe);
-#else
         int exitCode = pclose(pipe);
 #endif
 

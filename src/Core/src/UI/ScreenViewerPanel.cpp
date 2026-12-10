@@ -77,8 +77,8 @@ namespace eighty
 
         ApplyConfig();
 
-        // Start audio capture if service available (must be capturing for AudioOnce to read)
-        if (audioCapture_ && !audioCapture_->IsCapturing())
+        // Only start audio capture when audio streaming is enabled
+        if (audioStreamEnabled_ && audioCapture_ && !audioCapture_->IsCapturing())
             audioCapture_->StartCapture();
 
         // Always pass audioCapture_ so the audio worker can be toggled via config
@@ -735,8 +735,12 @@ namespace eighty
         {
             int decSkips = display.GetDecodeSkips();
             int decoded  = display.GetDecodeCount();
+            uint32_t seqGap = display.GetSeqGap();
             ImGui::SameLine(0, 12);
-            ImGui::TextDisabled("seq %u (%d decoded)", display.GetFrameSeq(), decoded);
+            if (seqGap > 2)
+                ImGui::TextColored(ImVec4(0.9f, 0.5f, 0.2f, 1.f), "seq %u (-%u behind, %d decoded)", display.GetFrameSeq(), seqGap, decoded);
+            else
+                ImGui::TextDisabled("seq %u (%d decoded)", display.GetFrameSeq(), decoded);
             if (decSkips > 0)
             {
                 ImGui::SameLine(0, 8);

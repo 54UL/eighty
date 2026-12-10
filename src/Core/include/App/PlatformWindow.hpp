@@ -53,6 +53,7 @@ namespace eighty
         virtual bool IsKeyboardHookInstalled() const = 0;
         virtual bool WasHookToggleRequested() = 0;
         virtual void DrainHookEvents(std::vector<PlatformKeyEvent>& out) = 0;
+        virtual void DrainHookMouseWheel(float& deltaY) = 0;
 
         // --- System tray ---
         virtual void CreateTrayIcon(const char* tooltip, std::function<void()> onExit) = 0;
@@ -62,6 +63,7 @@ namespace eighty
         // --- Clipboard ---
         virtual uint32_t GetClipboardSequence() = 0;
         virtual std::string GetClipboardText() = 0;
+        virtual void SetTransparentComposition(bool enabled) = 0;
     };
 
     // No-op implementation for platforms without these features
@@ -82,11 +84,13 @@ namespace eighty
         bool IsKeyboardHookInstalled() const override { return false; }
         bool WasHookToggleRequested() override { return false; }
         void DrainHookEvents(std::vector<PlatformKeyEvent>&) override {}
+        void DrainHookMouseWheel(float&) override {}
         void CreateTrayIcon(const char*, std::function<void()>) override {}
         void RemoveTrayIcon() override {}
         void HideFromTaskbar() override {}
         uint32_t GetClipboardSequence() override { return 0; }
         std::string GetClipboardText() override { return {}; }
+        void SetTransparentComposition(bool) override {}
     };
 
 } // namespace eighty

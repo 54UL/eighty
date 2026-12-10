@@ -19,13 +19,19 @@ namespace eighty
     public:
         explicit ChatPanel(UIContext& ctx, ThreadRegistry& threads, ChatHistory& history);
         void Draw(bool* open);
+        void DrawOverlay();  // borderless, no title bar — for ChatOnly view mode
         void SetPendingInput(const std::string& text);
         void AppendToInput(const std::string& text);
 
         bool keyboardFocus = false;  // keep keyboard focus on chat input
         void ScrollToBottom() { scrollToBottom_ = true; }
+        void AddScrollDelta(float delta) { pendingScrollDelta_ += delta; }
 
     private:
+        void DrawContent();       // full content (history + input bar)
+        void DrawOverlayContent();// history + compact input bar
+        void DrawHistory(float inputBarHeight);
+        void DrawInputBar(bool compact);
         void SendMessage();
         void DrainResponses();
 
@@ -41,6 +47,7 @@ namespace eighty
         int   copiedIndex_   = -1;
         float copiedTimer_   = 0.f;
         bool  aiEnabled_     = true;
+        float pendingScrollDelta_ = 0.f;
     };
 
 } // namespace eighty

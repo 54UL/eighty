@@ -26,7 +26,6 @@ if(NOT EIGHTY_HEADLESS)
     message(STATUS "Compiling eighty (UI)")
     add_subdirectory(Entry)
 endif()
-
 message(STATUS "Compiling eighty-server (headless)")
 add_subdirectory(Server)
 
