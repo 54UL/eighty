@@ -540,7 +540,7 @@ namespace eighty
             float offsetY = (avail.y - displayH) * 0.5f + panOffset_.y;
 
             ImGui::SetCursorPos(ImVec2(offsetX, offsetY));
-            ImGui::Image(reinterpret_cast<ImTextureID>(static_cast<intptr_t>(textureId_)),
+            ImGui::Image(static_cast<ImTextureID>(textureId_),
                          ImVec2(displayW, displayH));
 
             // Stall overlay when receiving and no new frames
