@@ -165,11 +165,12 @@ namespace eighty
 
     void Win32PlatformWindow::RegisterGlobalHotkey(int id, int vk)
     {
-        BOOL ok = ::RegisterHotKey(hwnd_, id, 0, vk);
+        const UINT modifiers = vk == VK_F10 ? MOD_NOREPEAT : 0;
+        BOOL ok = ::RegisterHotKey(hwnd_, id, modifiers, vk);
         if (!ok)
         {
             // Fallback: register as thread message (hwnd=NULL)
-            ok = ::RegisterHotKey(nullptr, id, 0, vk);
+            ok = ::RegisterHotKey(nullptr, id, modifiers, vk);
         }
         spdlog::info("[Win32Platform] RegisterHotKey id={} vk=0x{:02X} -> {}",
                      id, vk, ok ? "OK" : "FAIL");

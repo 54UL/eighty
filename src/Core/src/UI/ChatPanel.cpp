@@ -260,9 +260,21 @@ namespace eighty
         DrawInputBar(true);
     }
 
-    void ChatPanel::SendMessage()
+    bool ChatPanel::SendScreenshot(std::vector<uint8_t> screenshot)
     {
-        if (inputBuf_.empty()) return;
+        if (waiting_ || screenshot.empty() || !ctx_.chat ||
+            ctx_.chat->GetBackend() != ClaudeChat::Backend::CodexCli ||
+            (ctx_.processingMode && *ctx_.processingMode != ProcessingMode::Local))
+            return false;
+
+        SendMessage(std::move(screenshot));
+        return true;
+    }
+
+    void ChatPanel::SendMessage(std::vector<uint8_t> screenshot)
+    {
+        const bool hasScreenshot = !screenshot.empty();
+        if (!hasScreenshot && inputBuf_.empty()) return;
 
         bool useRemote = ctx_.processingMode
                       && *ctx_.processingMode == ProcessingMode::Remote
@@ -312,7 +324,9 @@ namespace eighty
             // Local mode: process locally
             ChatMessage userMsg;
             userMsg.role      = "user";
-            userMsg.content   = inputBuf_;
+            userMsg.content   = hasScreenshot
+                ? "[Screenshot] Read the visible exercise and give me a concise hint for the next step."
+                : inputBuf_;
             userMsg.timestamp = std::time(nullptr);
             history_.AddMessage(userMsg);
 
@@ -321,15 +335,16 @@ namespace eighty
                 ctx_.remoteService->GetFeedClient().SendChatSync(
                     userMsg.role, userMsg.content, userMsg.timestamp);
 
-            std::string message = std::move(inputBuf_);
-            inputBuf_.clear();
+            std::string message = userMsg.content;
+            if (!hasScreenshot)
+                inputBuf_.clear();
             scrollToBottom_ = true;
 
-            if (aiEnabled_ && ctx_.chat && ctx_.chat->IsAvailable())
+            if ((hasScreenshot || aiEnabled_) && ctx_.chat && ctx_.chat->IsAvailable())
             {
                 waiting_ = true;
                 waitStartTime_ = ImGui::GetTime();
-                ctx_.chat->SendMessageAsync(message, history_.ActiveMessages(), threads_);
+                ctx_.chat->SendMessageAsync(message, history_.ActiveMessages(), threads_, std::move(screenshot));
 
                 if (ctx_.telemetry)
                     ctx_.telemetry->chatMessages++;

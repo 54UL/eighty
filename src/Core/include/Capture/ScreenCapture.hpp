@@ -69,6 +69,7 @@ namespace eighty
 
         bool CaptureFrame(CapturedFrame& frame) override;
         bool CaptureRegion(CapturedFrame& frame, const CaptureRect& region) override;
+        bool CaptureActiveWindow(CapturedFrame& frame);
         void Release() override;
 
         int ScreenWidth() const override { return cachedW_; }
@@ -76,6 +77,7 @@ namespace eighty
 
     private:
         bool CaptureFullScreen(CapturedFrame& frame);
+        bool CaptureArea(CapturedFrame& frame, int x, int y, int w, int h);
         void BgraToRgb(const uint8_t* bgra, uint8_t* rgb, int pixelCount);
 
 #ifdef _WIN32

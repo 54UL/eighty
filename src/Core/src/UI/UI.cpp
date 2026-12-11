@@ -184,6 +184,40 @@ namespace eighty
             };
         }
 
+#ifdef _WIN32
+        if (auto* e = config_.Find("capture_to_chat"))
+        {
+            e->onChange = [this, e](bool pressed) {
+                e->value = false;
+                if (!pressed || !chatPanel_) return;
+                if (!chat_ || chat_->GetBackend() != ClaudeChat::Backend::CodexCli ||
+                    processingMode_ != ProcessingMode::Local)
+                {
+                    PushToast("Select Codex CLI and local processing to send a screenshot.", ui::kColorWarning);
+                    return;
+                }
+
+                CapturedFrame frame;
+                GdiScreenCapture capture;
+                if (!capture.CaptureActiveWindow(frame))
+                {
+                    PushToast("Focus a window you can capture, then try again.", ui::kColorWarning);
+                    return;
+                }
+
+                auto image = jpeg::Encode(frame.pixels.data(), frame.width, frame.height, 93);
+                if (image.empty() || !chatPanel_->SendScreenshot(std::move(image)))
+                {
+                    PushToast("Screenshot not sent. Wait for the current chat reply and try again.", ui::kColorWarning);
+                    return;
+                }
+
+                showChat_ = true;
+                PushToast("Screenshot sent to Codex.", ui::kColorConnected);
+            };
+        }
+#endif
+
         // Wire AppConfig into SDL2App for hotkey dispatch
         if (app)
         {
@@ -224,7 +258,8 @@ namespace eighty
         {
             std::string cli = engine_->globals_->Get(gk::prefix::APP, gk::key::USE_CLI);
             if (!cli.empty())
-                chat_->SetUseCLI(cli == "1");
+                chat_->SetBackend(cli == "codex" ? ClaudeChat::Backend::CodexCli :
+                    cli == "1" ? ClaudeChat::Backend::ClaudeCli : ClaudeChat::Backend::AnthropicApi);
         }
 
         // Audio & Speech services
@@ -640,19 +675,22 @@ namespace eighty
         {
             if (ctx_.chat)
             {
-                bool useCLI = ctx_.chat->GetUseCLI();
-                if (ImGui::Checkbox("Use Claude Code CLI", &useCLI))
+                using Backend = ClaudeChat::Backend;
+                int backend = static_cast<int>(ctx_.chat->GetBackend());
+                const char* const labels[] = { "Anthropic API", "Claude Code CLI", "Codex CLI" };
+                const char* const savedValues[] = { "0", "1", "codex" };
+                if (ImGui::Combo("Provider", &backend, labels, IM_ARRAYSIZE(labels)))
                 {
-                    ctx_.chat->SetUseCLI(useCLI);
+                    ctx_.chat->SetBackend(static_cast<Backend>(backend));
                     if (g)
-                        g->Set(gk::prefix::APP, gk::key::USE_CLI, useCLI ? "1" : "0");
+                        g->Set(gk::prefix::APP, gk::key::USE_CLI, savedValues[backend]);
                 }
                 ImGui::SameLine();
                 ImGui::TextDisabled("(?)");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Uses the 'claude' CLI instead of the API.\nRequires Claude Code CLI installed and authenticated.");
+                    ImGui::SetTooltip("CLI providers must be on PATH and signed in.\nRun 'codex login' or sign in through 'claude'.");
 
-                if (!useCLI)
+                if (backend == static_cast<int>(Backend::AnthropicApi))
                 {
                     bool envChanged = false;
                     for (auto& [key, entry] : envOverrides_.entries)

@@ -44,8 +44,43 @@ namespace eighty
     bool GdiScreenCapture::CaptureFullScreen(CapturedFrame& frame)
     {
 #ifdef _WIN32
-        int w = GetSystemMetrics(SM_CXSCREEN);
-        int h = GetSystemMetrics(SM_CYSCREEN);
+        return CaptureArea(frame, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+#else
+        (void)frame;
+        return false;
+#endif
+    }
+
+    bool GdiScreenCapture::CaptureActiveWindow(CapturedFrame& frame)
+    {
+#ifdef _WIN32
+        HWND window = GetForegroundWindow();
+        RECT bounds{};
+        DWORD owner = 0, affinity = WDA_NONE;
+        if (!window || window == GetDesktopWindow() || window == GetShellWindow() ||
+            !GetWindowThreadProcessId(window, &owner) || owner == GetCurrentProcessId() ||
+            (GetWindowDisplayAffinity(window, &affinity) && affinity != WDA_NONE) ||
+            !GetWindowRect(window, &bounds))
+            return false;
+
+        const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        RECT desktop{x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                     y + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+        if (!IntersectRect(&bounds, &bounds, &desktop))
+            return false;
+        return CaptureArea(frame, bounds.left, bounds.top, bounds.right - bounds.left,
+                           bounds.bottom - bounds.top) && GetForegroundWindow() == window;
+#else
+        (void)frame;
+        return false;
+#endif
+    }
+
+    bool GdiScreenCapture::CaptureArea(CapturedFrame& frame, int x, int y, int w, int h)
+    {
+#ifdef _WIN32
+        if (w <= 0 || h <= 0) return false;
 
         // Reallocate GDI objects only when resolution changes
         if (w != cachedW_ || h != cachedH_)
@@ -55,6 +90,11 @@ namespace eighty
             if (!hdcScreen_) return false;
             hdcMem_ = CreateCompatibleDC(hdcScreen_);
             hBmp_ = CreateCompatibleBitmap(hdcScreen_, w, h);
+            if (!hdcMem_ || !hBmp_)
+            {
+                Release();
+                return false;
+            }
             hOld_ = SelectObject(hdcMem_, hBmp_);
             bi_ = {};
             bi_.biSize        = sizeof(bi_);
@@ -69,10 +109,14 @@ namespace eighty
         }
 
         // CAPTUREBLT includes layered / transparent windows
-        BitBlt(hdcMem_, 0, 0, w, h, hdcScreen_, 0, 0, SRCCOPY | CAPTUREBLT);
+        if (!BitBlt(hdcMem_, 0, 0, w, h, hdcScreen_, x, y, SRCCOPY | CAPTUREBLT))
+            return false;
 
-        GetDIBits(hdcMem_, hBmp_, 0, h, bgraBuffer_.data(),
-                  reinterpret_cast<BITMAPINFO*>(&bi_), DIB_RGB_COLORS);
+        SelectObject(hdcMem_, hOld_);
+        const auto rows = GetDIBits(hdcMem_, hBmp_, 0, h, bgraBuffer_.data(),
+                                    reinterpret_cast<BITMAPINFO*>(&bi_), DIB_RGB_COLORS);
+        SelectObject(hdcMem_, hBmp_);
+        if (rows != h) return false;
 
         // Convert BGRA -> RGB
         frame.width  = w;
@@ -82,6 +126,7 @@ namespace eighty
         return true;
 #else
         (void)frame;
+        (void)x; (void)y; (void)w; (void)h;
         return false;
 #endif
     }
