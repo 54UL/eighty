@@ -41,6 +41,7 @@ namespace eighty
 
         // Fill the entire viewport — margins are handled at the SDL window level
         ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowViewport(vp->ID);
         ImGui::SetNextWindowPos(vp->Pos);
         ImGui::SetNextWindowSize(vp->Size);
 

@@ -213,6 +213,7 @@ namespace eighty
                 }
 
                 showChat_ = true;
+                spdlog::info("[UI] Queued F10 screenshot ({}x{}) for Codex CLI", frame.width, frame.height);
                 PushToast("Screenshot sent to Codex.", ui::kColorConnected);
             };
         }
@@ -320,6 +321,10 @@ namespace eighty
     void UI::UpdateUI()
     {
         TickUI();
+
+        if (chatPanel_ && (viewMode_ == ViewMode::Hidden ||
+                          (viewMode_ == ViewMode::Normal && !showChat_)))
+            chatPanel_->DrainResponses();
 
         // Sync keyboard focus state from AppConfig
         if (chatPanel_)
@@ -860,7 +865,8 @@ namespace eighty
 
         float dt = ImGui::GetIO().DeltaTime;
         float y  = 60.f;
-        float padX = 16.f;
+        const auto* viewport = ImGui::GetMainViewport();
+        const float padX = 16.f;
 
         for (int i = (int)toasts_.size() - 1; i >= 0; --i)
         {
@@ -870,14 +876,15 @@ namespace eighty
 
             float alpha = std::min(t.lifetime, 1.f);
             ImGui::SetNextWindowBgAlpha(0.85f * alpha);
-            ImGui::SetNextWindowPos(ImVec2(padX, y));
+            ImGui::SetNextWindowViewport(viewport->ID);
+            ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + padX, viewport->WorkPos.y + y));
 
             char id[32];
             snprintf(id, sizeof(id), "##toast%d", i);
             ImGui::Begin(id, nullptr,
                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                 ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
-                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking);
+                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoInputs);
 
             ImVec4 col = t.color;
             col.w *= alpha;
@@ -1500,6 +1507,7 @@ namespace eighty
         ImVec2 pos(vp->Pos.x + vp->Size.x - textSize.x - pad * 3,
                    vp->Pos.y + pad);
 
+        ImGui::SetNextWindowViewport(vp->ID);
         ImGui::SetNextWindowPos(pos);
         ImGui::SetNextWindowBgAlpha(0.25f);
         ImGui::Begin("##OverlayStatus", nullptr,

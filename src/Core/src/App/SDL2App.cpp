@@ -517,6 +517,7 @@ namespace eighty
                 SetRunningStatus(false);
                 return;
             case SDL_WINDOWEVENT:
+                if (event.window.windowID != SDL_GetWindowID(window_)) break;
                 if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                     event.window.event == SDL_WINDOWEVENT_RESIZED)
                 {

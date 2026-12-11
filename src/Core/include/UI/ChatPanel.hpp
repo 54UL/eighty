@@ -23,6 +23,7 @@ namespace eighty
         void SetPendingInput(const std::string& text);
         void AppendToInput(const std::string& text);
         bool SendScreenshot(std::vector<uint8_t> screenshot);
+        void DrainResponses();
 
         bool keyboardFocus = false;  // keep keyboard focus on chat input
         void ScrollToBottom() { scrollToBottom_ = true; }
@@ -34,7 +35,6 @@ namespace eighty
         void DrawHistory(float inputBarHeight);
         void DrawInputBar(bool compact);
         void SendMessage(std::vector<uint8_t> screenshot = {});
-        void DrainResponses();
 
         UIContext&       ctx_;
         ThreadRegistry& threads_;
