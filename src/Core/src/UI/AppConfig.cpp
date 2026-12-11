@@ -119,7 +119,7 @@ void AppConfig::RegisterDefaults()
 #ifdef _WIN32
     Register("capture_to_chat", "Send Active Window to Codex",
              false, 0x79 /*VK_F10*/,
-             "Captures the visible area of the active window and sends it to Codex CLI.");
+             "Sends the visible area of the active window, or the window behind Eighty, to Codex CLI.");
 #endif
 }
 

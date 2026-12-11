@@ -201,7 +201,7 @@ namespace eighty
                 GdiScreenCapture capture;
                 if (!capture.CaptureActiveWindow(frame))
                 {
-                    PushToast("Focus a window you can capture, then try again.", ui::kColorWarning);
+                    PushToast("No capturable window found. Open the exercise and try F10 again.", ui::kColorWarning);
                     return;
                 }
 

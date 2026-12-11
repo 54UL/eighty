@@ -1,5 +1,9 @@
 #include <Capture/ScreenCapture.hpp>
 #include <algorithm>
+#ifdef _WIN32
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
+#endif
 
 namespace eighty
 {
@@ -54,13 +58,61 @@ namespace eighty
     bool GdiScreenCapture::CaptureActiveWindow(CapturedFrame& frame)
     {
 #ifdef _WIN32
-        HWND window = GetForegroundWindow();
+        const HWND foreground = GetForegroundWindow();
+        DWORD owner = 0;
         RECT bounds{};
-        DWORD owner = 0, affinity = WDA_NONE;
-        if (!window || window == GetDesktopWindow() || window == GetShellWindow() ||
-            !GetWindowThreadProcessId(window, &owner) || owner == GetCurrentProcessId() ||
-            (GetWindowDisplayAffinity(window, &affinity) && affinity != WDA_NONE) ||
-            !GetWindowRect(window, &bounds))
+        if (!foreground || !GetWindowThreadProcessId(foreground, &owner) ||
+            !GetWindowRect(foreground, &bounds))
+            return false;
+
+        HWND window = foreground;
+        if (owner == GetCurrentProcessId())
+        {
+            struct Search
+            {
+                HWND foreground;
+                POINT point;
+                DWORD ownProcess;
+                bool belowForeground = false;
+                HWND target = nullptr;
+            } search{foreground, {}, owner};
+
+            if (!GetCursorPos(&search.point) || !PtInRect(&bounds, search.point))
+            {
+                search.point = {bounds.left + (bounds.right - bounds.left) / 2,
+                                bounds.top + (bounds.bottom - bounds.top) / 2};
+            }
+
+            EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
+                auto& search = *reinterpret_cast<Search*>(data);
+                if (!search.belowForeground)
+                {
+                    search.belowForeground = candidate == search.foreground;
+                    return TRUE;
+                }
+
+                DWORD owner = 0, cloaked = 0;
+                RECT rect{};
+                if (!IsWindowVisible(candidate) || IsIconic(candidate) ||
+                    candidate == GetDesktopWindow() || candidate == GetShellWindow() ||
+                    !GetWindowRect(candidate, &rect) || !PtInRect(&rect, search.point) ||
+                    !GetWindowThreadProcessId(candidate, &owner) || owner == search.ownProcess ||
+                    (SUCCEEDED(DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+                     cloaked != 0))
+                    return TRUE;
+
+                search.target = candidate;
+                return FALSE;
+            }, reinterpret_cast<LPARAM>(&search));
+
+            window = search.target;
+            if (!window || !GetWindowRect(window, &bounds))
+                return false;
+        }
+
+        DWORD affinity = WDA_NONE;
+        if (window == GetDesktopWindow() || window == GetShellWindow() ||
+            (GetWindowDisplayAffinity(window, &affinity) && affinity != WDA_NONE))
             return false;
 
         const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -70,7 +122,7 @@ namespace eighty
         if (!IntersectRect(&bounds, &bounds, &desktop))
             return false;
         return CaptureArea(frame, bounds.left, bounds.top, bounds.right - bounds.left,
-                           bounds.bottom - bounds.top) && GetForegroundWindow() == window;
+                           bounds.bottom - bounds.top) && GetForegroundWindow() == foreground;
 #else
         (void)frame;
         return false;
