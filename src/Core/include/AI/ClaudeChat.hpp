@@ -3,6 +3,8 @@
 #include <AI/IChatProvider.hpp>
 #include <Http/HttpClient.hpp>
 #include <Threading/ThreadRegistry.hpp>
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 
 namespace eighty
@@ -10,6 +12,8 @@ namespace eighty
     class ClaudeChat : public IChatProvider
     {
     public:
+        enum class Backend { AnthropicApi, ClaudeCli, CodexCli };
+
         struct Config
         {
             std::string apiKey;
@@ -24,10 +28,10 @@ namespace eighty
         ClaudeChat(HttpClient& http, const Config& config);
 
         std::string Name() const override { return "Claude AI"; }
-        bool IsAvailable() const override { return config_.useCLI || !config_.apiKey.empty(); }
+        bool IsAvailable() const override { return GetBackend() != Backend::AnthropicApi || !config_.apiKey.empty(); }
         void SetApiKey(const std::string& key) { config_.apiKey = key; }
-        void SetUseCLI(bool enabled) { config_.useCLI = enabled; }
-        bool GetUseCLI() const { return config_.useCLI; }
+        void SetBackend(Backend backend) { backend_.store(backend); }
+        Backend GetBackend() const { return backend_.load(); }
 
         ChatResponse SendMessage(
             const std::string& message,
@@ -41,7 +45,8 @@ namespace eighty
         void SendMessageAsync(
             const std::string& message,
             const std::vector<ChatMessage>& history,
-            ThreadRegistry& threads);
+            ThreadRegistry& threads,
+            std::vector<uint8_t> image = {});
 
         template <typename Fn>
         size_t DrainResults(Fn&& fn)
@@ -58,14 +63,16 @@ namespace eighty
         ChatResponse CallApi(const std::string& systemPrompt,
                              const std::string& message,
                              const std::vector<ChatMessage>& history);
-        ChatResponse CallCLI(const std::string& systemPrompt,
+        ChatResponse CallCLI(Backend backend, const std::string& systemPrompt,
                              const std::string& message,
-                             const std::vector<ChatMessage>& history);
+                             const std::vector<ChatMessage>& history,
+                             const std::vector<uint8_t>& image = {});
         ChatResponse ParseResponse(const std::string& responseBody);
         std::vector<ChatMessage> TrimHistory(const std::vector<ChatMessage>& history) const;
 
         HttpClient& http_;
         Config      config_;
+        std::atomic<Backend> backend_;
         std::string systemPrompt_;
 
         std::mutex                  mutex_;

@@ -1,4 +1,5 @@
 #include <Speech/VoskRecognizer.hpp>
+#include <filesystem>
 #include <spdlog/spdlog.h>
 
 #ifdef HAS_VOSK
@@ -29,7 +30,16 @@ namespace eighty
             Shutdown();
         }
 
-        modelPath_ = config.modelPath;
+        // Vosk's Windows file readers expect forward slashes throughout the model path.
+        std::error_code pathError;
+        const auto absolutePath = std::filesystem::absolute(config.modelPath, pathError);
+        if (pathError)
+        {
+            error_ = "Could not resolve Vosk model path: " + pathError.message();
+            spdlog::error("VoskRecognizer: {}", error_);
+            return false;
+        }
+        modelPath_ = absolutePath.generic_string();
 
         spdlog::info("VoskRecognizer: loading model from '{}'", modelPath_);
 

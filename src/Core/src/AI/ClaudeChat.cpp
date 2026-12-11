@@ -19,7 +19,8 @@ namespace eighty
 {
 
     ClaudeChat::ClaudeChat(HttpClient& http, const Config& config)
-        : http_(http), config_(config)
+        : http_(http), config_(config),
+          backend_(config.useCLI ? Backend::ClaudeCli : Backend::AnthropicApi)
     {
         // Load system prompt from instructions file
         std::ifstream f(config_.promptsDir + "instructions.txt");
@@ -43,8 +44,9 @@ namespace eighty
         const std::string& message,
         const std::vector<ChatMessage>& history)
     {
-        if (config_.useCLI)
-            return CallCLI(systemPrompt_, message, history);
+        const auto backend = GetBackend();
+        if (backend != Backend::AnthropicApi)
+            return CallCLI(backend, systemPrompt_, message, history);
         return CallApi(systemPrompt_, message, history);
     }
 
@@ -107,16 +109,22 @@ namespace eighty
     }
 
     ChatResponse ClaudeChat::CallCLI(
+        Backend backend,
         const std::string& systemPrompt,
         const std::string& message,
-        const std::vector<ChatMessage>& history)
+        const std::vector<ChatMessage>& history,
+        const std::vector<uint8_t>& image)
     {
         ChatResponse resp;
         resp.timestamp = std::time(nullptr);
 
-        // Build command: claude -p --output-format text
-        std::string cmd = "claude -p --output-format text";
-        if (!systemPrompt.empty())
+        const bool useCodex = backend == Backend::CodexCli;
+        const std::string cliName = useCodex ? "Codex CLI" : "Claude CLI";
+        std::string cmd = useCodex
+            ? "codex exec --json --color never --ephemeral --ignore-user-config "
+              "--skip-git-repo-check --sandbox read-only"
+            : "claude -p --output-format text";
+        if (!useCodex && !systemPrompt.empty())
         {
             std::string tmpPath = "config/prompts/.cli_system_tmp.txt";
             std::ofstream tmpF(tmpPath, std::ios::binary);
@@ -131,6 +139,8 @@ namespace eighty
         // Build the full prompt with conversation history.
         // The CLI is stateless, so we include prior turns as context.
         std::string fullMessage;
+        if (useCodex && !systemPrompt.empty())
+            fullMessage = systemPrompt + "\n\n";
         auto trimmed = TrimHistory(history);
         if (!trimmed.empty())
         {
@@ -150,24 +160,50 @@ namespace eighty
         // translation) and feed it via stdin redirection (<).  The old approach
         // of `type file | cmd` on Windows mangled encoding and sometimes left
         // stdin empty, causing error code 1 from the CLI.
-        std::string msgTmpPath = "config/prompts/.cli_input_tmp.txt";
+        static std::atomic<unsigned long> inputSequence{0};
+        const auto timestamp = std::chrono::system_clock::now().time_since_epoch().count();
+        struct TempInput
+        {
+            std::string path;
+            ~TempInput() { if (!path.empty()) std::remove(path.c_str()); }
+        } input{"config/prompts/.cli_input_" + std::to_string(timestamp) + "_" +
+                std::to_string(inputSequence++) + ".txt"};
+        const auto& msgTmpPath = input.path;
+        TempInput attachment;
+        if (!image.empty())
+        {
+            attachment.path = input.path + ".jpg";
+            std::ofstream file(attachment.path, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(image.data()), image.size());
+            file.close();
+            if (!file)
+            {
+                resp.ok = false;
+                resp.error = "Could not save the screenshot for Codex.";
+                return resp;
+            }
+            cmd += " --image \"" + attachment.path + "\"";
+        }
+        if (useCodex)
+            cmd += " -";
         {
             std::ofstream msgF(msgTmpPath, std::ios::binary);
-            if (!msgF.is_open())
+            msgF << fullMessage;
+            msgF.close();
+            if (!msgF)
             {
                 resp.ok = false;
                 resp.error = "Failed to write temp input file";
                 spdlog::error("[ClaudeChat] {}", resp.error);
                 return resp;
             }
-            msgF << fullMessage;
         }
 
         // Use < redirection (direct file-to-stdin, encoding-safe on all platforms)
 #ifdef _WIN32
         // Use CreateProcess with CREATE_NO_WINDOW to suppress the console flash.
         // _popen spawns a visible cmd.exe window which is disruptive for a GUI app.
-        std::string fullCmd = "cmd.exe /C " + cmd + " < \"" + msgTmpPath + "\" 2>&1";
+        std::string fullCmd = "cmd.exe /D /C " + cmd + " < \"" + msgTmpPath + "\" 2>&1";
 
         SECURITY_ATTRIBUTES sa = {};
         sa.nLength = sizeof(sa);
@@ -177,7 +213,7 @@ namespace eighty
         if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0))
         {
             resp.ok = false;
-            resp.error = "Failed to create pipe for claude CLI";
+            resp.error = "Failed to create pipe for " + cliName;
             spdlog::error("[ClaudeChat] {}", resp.error);
             return resp;
         }
@@ -200,7 +236,7 @@ namespace eighty
         {
             CloseHandle(hReadPipe);
             resp.ok = false;
-            resp.error = "Failed to launch claude CLI";
+            resp.error = "Failed to launch " + cliName;
             spdlog::error("[ClaudeChat] {}", resp.error);
             return resp;
         }
@@ -226,7 +262,7 @@ namespace eighty
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
             resp.ok = false;
-            resp.error = "Claude CLI timed out after " + std::to_string(config_.cliTimeoutSeconds) + " seconds";
+            resp.error = cliName + " timed out after " + std::to_string(config_.cliTimeoutSeconds) + " seconds";
             spdlog::error("[ClaudeChat] {}", resp.error);
             return resp;
         }
@@ -246,7 +282,7 @@ namespace eighty
         if (!pipe)
         {
             resp.ok = false;
-            resp.error = "Failed to launch claude CLI";
+            resp.error = "Failed to launch " + cliName;
             spdlog::error("[ClaudeChat] {}", resp.error);
             return resp;
         }
@@ -261,9 +297,10 @@ namespace eighty
 
         if (readFuture.wait_for(std::chrono::seconds(config_.cliTimeoutSeconds)) == std::future_status::timeout)
         {
+            readFuture.wait();
             pclose(pipe);
             resp.ok = false;
-            resp.error = "Claude CLI timed out after " + std::to_string(config_.cliTimeoutSeconds) + " seconds";
+            resp.error = cliName + " timed out after " + std::to_string(config_.cliTimeoutSeconds) + " seconds";
             spdlog::error("[ClaudeChat] {}", resp.error);
             return resp;
         }
@@ -274,8 +311,27 @@ namespace eighty
         if (exitCode != 0)
         {
             resp.ok = false;
-            resp.error = "claude CLI exited with code " + std::to_string(exitCode) + ": " + output;
+            resp.error = cliName + " exited with code " + std::to_string(exitCode) + ": " + output;
             spdlog::error("[ClaudeChat] {}", resp.error);
+        }
+        else if (useCodex)
+        {
+            std::istringstream events(output);
+            for (std::string line; std::getline(events, line);)
+            {
+                const auto event = nlohmann::json::parse(line, nullptr, false);
+                if (!event.is_object() || event.value("type", "") != "item.completed" ||
+                    !event.contains("item") || !event["item"].is_object())
+                    continue;
+                const auto& item = event["item"];
+                if (item.value("type", "") == "agent_message")
+                    resp.content = item.value("text", "");
+            }
+            if (resp.content.empty())
+            {
+                resp.ok = false;
+                resp.error = "Codex CLI returned no answer.";
+            }
         }
         else
         {
@@ -319,14 +375,17 @@ namespace eighty
     void ClaudeChat::SendMessageAsync(
         const std::string& message,
         const std::vector<ChatMessage>& history,
-        ThreadRegistry& threads)
+        ThreadRegistry& threads,
+        std::vector<uint8_t> image)
     {
         auto historyCopy = history;
 
-        threads.Submit([this, message, historyCopy = std::move(historyCopy)]() {
+        threads.Submit([this, message, historyCopy = std::move(historyCopy), image = std::move(image)]() {
             Stopwatch sw;
             sw.Start();
-            auto result = SendMessage(message, historyCopy);
+            auto result = image.empty()
+                ? SendMessage(message, historyCopy)
+                : CallCLI(Backend::CodexCli, systemPrompt_, message, historyCopy, image);
             sw.Stop();
             result.latencyMs = sw.ElapsedMs();
             spdlog::info("[ClaudeChat] Response in {}", Stopwatch::FormatElapsed(result.latencyMs));

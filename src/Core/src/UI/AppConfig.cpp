@@ -115,6 +115,12 @@ void AppConfig::RegisterDefaults()
     Register("view_mode_cycle", "Cycle View Mode",
              false, 0x78 /*VK_F9*/,
              "Cycles between Normal, Chat Only, and Hidden modes.");
+
+#ifdef _WIN32
+    Register("capture_to_chat", "Send Active Window to Codex",
+             false, 0x79 /*VK_F10*/,
+             "Sends the visible area of the active window, or the window behind Eighty, to Codex CLI.");
+#endif
 }
 
 std::string AppConfig::VkToLabel(int vk)

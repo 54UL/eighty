@@ -184,6 +184,41 @@ namespace eighty
             };
         }
 
+#ifdef _WIN32
+        if (auto* e = config_.Find("capture_to_chat"))
+        {
+            e->onChange = [this, e](bool pressed) {
+                e->value = false;
+                if (!pressed || !chatPanel_) return;
+                if (!chat_ || chat_->GetBackend() != ClaudeChat::Backend::CodexCli ||
+                    processingMode_ != ProcessingMode::Local)
+                {
+                    PushToast("Select Codex CLI and local processing to send a screenshot.", ui::kColorWarning);
+                    return;
+                }
+
+                CapturedFrame frame;
+                GdiScreenCapture capture;
+                if (!capture.CaptureActiveWindow(frame))
+                {
+                    PushToast("No capturable window found. Open the exercise and try F10 again.", ui::kColorWarning);
+                    return;
+                }
+
+                auto image = jpeg::Encode(frame.pixels.data(), frame.width, frame.height, 93);
+                if (image.empty() || !chatPanel_->SendScreenshot(std::move(image)))
+                {
+                    PushToast("Screenshot not sent. Wait for the current chat reply and try again.", ui::kColorWarning);
+                    return;
+                }
+
+                showChat_ = true;
+                spdlog::info("[UI] Queued F10 screenshot ({}x{}) for Codex CLI", frame.width, frame.height);
+                PushToast("Screenshot sent to Codex.", ui::kColorConnected);
+            };
+        }
+#endif
+
         // Wire AppConfig into SDL2App for hotkey dispatch
         if (app)
         {
@@ -224,7 +259,8 @@ namespace eighty
         {
             std::string cli = engine_->globals_->Get(gk::prefix::APP, gk::key::USE_CLI);
             if (!cli.empty())
-                chat_->SetUseCLI(cli == "1");
+                chat_->SetBackend(cli == "codex" ? ClaudeChat::Backend::CodexCli :
+                    cli == "1" ? ClaudeChat::Backend::ClaudeCli : ClaudeChat::Backend::AnthropicApi);
         }
 
         // Audio & Speech services
@@ -285,6 +321,10 @@ namespace eighty
     void UI::UpdateUI()
     {
         TickUI();
+
+        if (chatPanel_ && (viewMode_ == ViewMode::Hidden ||
+                          (viewMode_ == ViewMode::Normal && !showChat_)))
+            chatPanel_->DrainResponses();
 
         // Sync keyboard focus state from AppConfig
         if (chatPanel_)
@@ -640,19 +680,22 @@ namespace eighty
         {
             if (ctx_.chat)
             {
-                bool useCLI = ctx_.chat->GetUseCLI();
-                if (ImGui::Checkbox("Use Claude Code CLI", &useCLI))
+                using Backend = ClaudeChat::Backend;
+                int backend = static_cast<int>(ctx_.chat->GetBackend());
+                const char* const labels[] = { "Anthropic API", "Claude Code CLI", "Codex CLI" };
+                const char* const savedValues[] = { "0", "1", "codex" };
+                if (ImGui::Combo("Provider", &backend, labels, IM_ARRAYSIZE(labels)))
                 {
-                    ctx_.chat->SetUseCLI(useCLI);
+                    ctx_.chat->SetBackend(static_cast<Backend>(backend));
                     if (g)
-                        g->Set(gk::prefix::APP, gk::key::USE_CLI, useCLI ? "1" : "0");
+                        g->Set(gk::prefix::APP, gk::key::USE_CLI, savedValues[backend]);
                 }
                 ImGui::SameLine();
                 ImGui::TextDisabled("(?)");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Uses the 'claude' CLI instead of the API.\nRequires Claude Code CLI installed and authenticated.");
+                    ImGui::SetTooltip("CLI providers must be on PATH and signed in.\nRun 'codex login' or sign in through 'claude'.");
 
-                if (!useCLI)
+                if (backend == static_cast<int>(Backend::AnthropicApi))
                 {
                     bool envChanged = false;
                     for (auto& [key, entry] : envOverrides_.entries)
@@ -822,7 +865,8 @@ namespace eighty
 
         float dt = ImGui::GetIO().DeltaTime;
         float y  = 60.f;
-        float padX = 16.f;
+        const auto* viewport = ImGui::GetMainViewport();
+        const float padX = 16.f;
 
         for (int i = (int)toasts_.size() - 1; i >= 0; --i)
         {
@@ -832,14 +876,15 @@ namespace eighty
 
             float alpha = std::min(t.lifetime, 1.f);
             ImGui::SetNextWindowBgAlpha(0.85f * alpha);
-            ImGui::SetNextWindowPos(ImVec2(padX, y));
+            ImGui::SetNextWindowViewport(viewport->ID);
+            ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + padX, viewport->WorkPos.y + y));
 
             char id[32];
             snprintf(id, sizeof(id), "##toast%d", i);
             ImGui::Begin(id, nullptr,
                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                 ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
-                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking);
+                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoInputs);
 
             ImVec4 col = t.color;
             col.w *= alpha;
@@ -1462,6 +1507,7 @@ namespace eighty
         ImVec2 pos(vp->Pos.x + vp->Size.x - textSize.x - pad * 3,
                    vp->Pos.y + pad);
 
+        ImGui::SetNextWindowViewport(vp->ID);
         ImGui::SetNextWindowPos(pos);
         ImGui::SetNextWindowBgAlpha(0.25f);
         ImGui::Begin("##OverlayStatus", nullptr,

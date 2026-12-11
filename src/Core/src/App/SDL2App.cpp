@@ -35,7 +35,9 @@ namespace eighty
             s_origCreateWindow_(vp);
 
         // Ensure the SDL window has OS decorations (title bar + controls)
-        SDL_Window* sdlWin = static_cast<SDL_Window*>(vp->PlatformHandle);
+        // The ImGui SDL2 backend stores a window ID in PlatformHandle.
+        const auto windowId = static_cast<Uint32>(reinterpret_cast<uintptr_t>(vp->PlatformHandle));
+        SDL_Window* sdlWin = SDL_GetWindowFromID(windowId);
         if (sdlWin)
             SDL_SetWindowBordered(sdlWin, SDL_TRUE);
 
@@ -327,7 +329,7 @@ namespace eighty
     {
         // Start the ImGui frame
         ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplSDL2_NewFrame(window_);
+        ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
         // Keep window size in sync (covers resize events we might miss)
@@ -515,6 +517,7 @@ namespace eighty
                 SetRunningStatus(false);
                 return;
             case SDL_WINDOWEVENT:
+                if (event.window.windowID != SDL_GetWindowID(window_)) break;
                 if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                     event.window.event == SDL_WINDOWEVENT_RESIZED)
                 {
